@@ -1,5 +1,11 @@
 # redb - Changelog
 
+## Unreleased
+
+* Fix iteration over a corrupted table that could run for hours without returning an entry or an
+  error. It now returns `StorageError::Corrupted`. This cannot occur in normal operation, and only
+  affects databases which were corrupted / externally modified.
+
 ## 5.0.1 - 2026-XX-XX
 * Fix `compact()` leaving free space in the file, which further calls did not return, when the
   file holds values larger than a page along with smaller ones

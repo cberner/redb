@@ -27,5 +27,13 @@ evidence should layer their own integrity check.
 page checksum before decoding anything, and report a file corrupted outside redb as
 `StorageError::Corrupted` instead of panicking. A plain `open()` trusts the file and may panic on a
 corrupted one. The hot paths (reads and writes on Tables) do not verify checksums, and their behavior
-on corrupted files is unspecified except that it will never cause undefined behavior; it may
-include infinite loops or panic.
+on corrupted files is unspecified except that it will never cause undefined behavior; they may
+panic.
+
+They do not loop forever, though: scans bound the work a corrupted file can cause. A cursor fails
+with `StorageError::Corrupted` once its path exceeds `MAX_BTREE_DEPTH`, which catches cycles, or
+once it has loaded more pages while moving in one direction than the database holds, which catches
+branch pages that share children and would otherwise make a scan take exponential time. A walk of
+a sound tree in one direction loads each page at most once. The page count restarts on a seek or a
+change of direction, since back-and-forth moves reload pages legitimately and are the caller's
+doing, not the file's.
