@@ -3,6 +3,8 @@
 ## 5.0.1 - 2026-XX-XX
 * Fix `compact()` leaving free space in the file, which further calls did not return, when the
   file holds values larger than a page along with smaller ones
+* Split B-tree pages when values grow through `get_mut()` or `entry().and_modify()`, avoiding
+  excessive writes and a possible panic when many large values share a leaf page.
 
 ## 5.0.0 - 2026-11-18
 
