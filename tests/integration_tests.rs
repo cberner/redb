@@ -4234,6 +4234,91 @@ fn compact_does_not_grow_file() {
     );
 }
 
+// Regression test for https://github.com/cberner/redb/issues/1707: values larger than a page,
+// each with small pages left in the free space below it that it needed whole.
+#[test]
+fn compact_moves_small_pages_out_of_the_way_of_large_ones() {
+    const SMALL: TableDefinition<u64, &[u8]> = TableDefinition::new("small");
+    const LARGE: TableDefinition<u64, &[u8]> = TableDefinition::new("large");
+    const LARGE_VALUES: u64 = 10;
+    const ROWS_PER_ROUND: u64 = 50;
+
+    let small_value = vec![7u8; 900];
+    let large_value = vec![9u8; 130 * 1024];
+
+    for mode in [CompactionMode::Balanced, CompactionMode::Maximum] {
+        let tmpfile = create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+
+        // A queue of small rows, appended to and removed from its oldest end, with a large value
+        // rewritten every third commit
+        let (mut next, mut oldest) = (0, 0);
+        for round in 0..150 {
+            let txn = db.begin_write().unwrap();
+            {
+                let mut small = txn.open_table(SMALL).unwrap();
+                for _ in 0..ROWS_PER_ROUND {
+                    small.insert(&next, small_value.as_slice()).unwrap();
+                    next += 1;
+                }
+                if round >= 20 {
+                    for _ in 0..ROWS_PER_ROUND {
+                        small.remove(&oldest).unwrap();
+                        oldest += 1;
+                    }
+                }
+                if round % 3 == 0 {
+                    let mut large = txn.open_table(LARGE).unwrap();
+                    large
+                        .insert(&(round % (3 * LARGE_VALUES)), large_value.as_slice())
+                        .unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        // Remove nearly all of the queue
+        let txn = db.begin_write().unwrap();
+        {
+            let mut small = txn.open_table(SMALL).unwrap();
+            while oldest < next - ROWS_PER_ROUND {
+                small.remove(&oldest).unwrap();
+                oldest += 1;
+            }
+        }
+        txn.commit().unwrap();
+
+        assert!(db.compact(mode).unwrap());
+        assert!(!db.compact(mode).unwrap());
+
+        let txn = db.begin_write().unwrap();
+        let stats = txn.stats().unwrap();
+        txn.abort().unwrap();
+        let page_size = stats.page_size() as u64;
+        let allocated = stats.allocated_pages() * page_size;
+        let file_size = tmpfile.as_file().metadata().unwrap().len();
+        // What is left free is less than the pages of one large value, and the file's header
+        let large_pages = (large_value.len() as u64 / page_size + 1).next_power_of_two();
+        assert!(
+            file_size <= allocated + (large_pages + 1) * page_size,
+            "{mode:?}: {file_size} byte file for {allocated} allocated bytes"
+        );
+
+        let txn = db.begin_read().unwrap();
+        let small = txn.open_table(SMALL).unwrap();
+        assert_eq!(small.len().unwrap(), ROWS_PER_ROUND);
+        for row in small.iter().unwrap() {
+            let (key, value) = row.unwrap();
+            assert!((oldest..next).contains(&key.value()));
+            assert_eq!(value.value(), small_value.as_slice());
+        }
+        let large = txn.open_table(LARGE).unwrap();
+        assert_eq!(large.len().unwrap(), LARGE_VALUES);
+        for row in large.iter().unwrap() {
+            assert_eq!(row.unwrap().1.value(), large_value.as_slice());
+        }
+    }
+}
+
 mod maximum_compaction {
     use super::create_tempfile;
     use redb::{

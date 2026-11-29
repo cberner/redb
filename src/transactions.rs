@@ -40,14 +40,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "logging")]
 use log::{debug, warn};
 
-const MAX_PAGES_PER_COMPACTION: usize = 1_000_000;
-// The pages that a pass of maximum compaction replaces before it commits. Small in unit tests, so
+// The pages that a pass of compaction considers moving before it commits. Small in unit tests, so
 // that they cover a compaction spread over many passes
-const MAX_PAGES_PER_PACK: usize = if cfg!(test) {
-    64
-} else {
-    MAX_PAGES_PER_COMPACTION
-};
+const MAX_PAGES_PER_COMPACTION: usize = if cfg!(test) { 64 } else { 1_000_000 };
+// The pages that a pass of maximum compaction replaces before it commits
+const MAX_PAGES_PER_PACK: usize = MAX_PAGES_PER_COMPACTION;
 const NEXT_SAVEPOINT_TABLE: SystemTableDefinition<(), SavepointId> =
     SystemTableDefinition::new("next_savepoint_id");
 pub(crate) const SAVEPOINT_TABLE: SystemTableDefinition<SavepointId, SerializedSavepoint> =
@@ -2249,26 +2246,39 @@ impl WriteTransaction {
         tables.table_tree.pack_tables(&mut budget)
     }
 
-    // Relocate pages to lower number regions/pages
-    // Returns true if a page(s) was moved
-    pub(crate) fn compact_pages(&mut self) -> Result<bool> {
+    // Relocate pages of an order below `order_limit` to lower number regions/pages
+    // Returns true if a page(s) was moved, and the order of the smallest page that found no free
+    // page below it, if any did
+    pub(crate) fn compact_pages(&mut self, order_limit: u8) -> Result<(bool, Option<u8>)> {
         let mut progress = false;
 
-        // Find the 1M highest pages
+        // Find the 1M highest pages, of those below the limit
+        let include = |page: PageNumber| page.page_order < order_limit;
         let mut highest_pages = BTreeMap::new();
         let mut tables = self.tables.lock().unwrap();
         let table_tree = &mut tables.table_tree;
-        table_tree.highest_index_pages(MAX_PAGES_PER_COMPACTION, &mut highest_pages)?;
+        table_tree.highest_index_pages(MAX_PAGES_PER_COMPACTION, include, &mut highest_pages)?;
         let mut system_tables = self.system_tables.lock().unwrap();
         let system_table_tree = &mut system_tables.table_tree;
-        system_table_tree.highest_index_pages(MAX_PAGES_PER_COMPACTION, &mut highest_pages)?;
+        system_table_tree.highest_index_pages(
+            MAX_PAGES_PER_COMPACTION,
+            include,
+            &mut highest_pages,
+        )?;
 
         let page_allocator = table_tree.page_allocator().clone();
 
-        // Calculate how many of them can be relocated to lower pages, starting from the last page
+        // Calculate how many of them can be relocated to lower pages, starting from the last page.
+        // Once a page finds no free page below it, neither do the pages of its order and above
+        // that are left: they are lower in the file, and need a block at least as large. Smaller
+        // pages still move, and the blocks they leave are where a larger page moves in a later
+        // pass
         let mut relocation_map = PageNumberHashMap::default();
+        let mut stuck_order = None;
         for path in highest_pages.into_values().rev() {
-            if relocation_map.contains_key(&path.page_number()) {
+            if stuck_order.is_some_and(|order| path.page_number().page_order >= order)
+                || relocation_map.contains_key(&path.page_number())
+            {
                 continue;
             }
             let old_page = page_allocator.get_page(path.page_number(), PageHint::None)?;
@@ -2298,7 +2308,7 @@ impl WriteTransaction {
                 }
             } else {
                 page_allocator.free(new_page_number, &PageTracker::ignore());
-                break;
+                stuck_order = Some(path.page_number().page_order);
             }
         }
 
@@ -2309,7 +2319,7 @@ impl WriteTransaction {
         table_tree.relocate_tables(&relocation_map)?;
         system_table_tree.relocate_tables(&relocation_map)?;
 
-        Ok(progress)
+        Ok((progress, stuck_order))
     }
 
     // NOTE: must be called before store_system_freed_pages() during commit, since this can create

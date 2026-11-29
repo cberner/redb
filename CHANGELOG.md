@@ -1,5 +1,9 @@
 # redb - Changelog
 
+## 5.0.1 - 2026-XX-XX
+* Fix `compact()` leaving free space in the file, which further calls did not return, when the
+  file holds values larger than a page along with smaller ones
+
 ## 5.0.0 - 2026-11-18
 
 ### Breaking changes

@@ -1320,16 +1320,17 @@ impl Database {
         // Packed before the pages are moved, so that the moves fill the space that packing frees
         let mut compacted = mode == CompactionMode::Maximum
             && self.pack_tables(writer_lock.as_ref(), header_lock.as_ref())?;
-        // Iteratively compact until no progress is made
+        // Iteratively compact until no progress is made. A pass considers a bounded number of the
+        // highest pages. When none of them moved, the next pass leaves out the orders that found
+        // no free page below them, so that it reaches the smaller pages under those
+        let mut order_limit = u8::MAX;
         loop {
-            let mut progress = false;
-
             let mut txn = self
                 .begin_write_with(writer_lock.as_ref(), header_lock.as_ref())
                 .map_err(|e| e.into_storage_error())?;
             txn.skip_allocator_state_record();
-            if txn.compact_pages()? {
-                progress = true;
+            let (progress, stuck_order) = txn.compact_pages(order_limit)?;
+            if progress {
                 txn.commit_with(header_lock.as_ref())
                     .map_err(|e| e.into_storage_error())?;
             } else {
@@ -1344,11 +1345,14 @@ impl Database {
                 header_lock.as_ref(),
             )?;
 
-            if !progress {
+            if progress {
+                compacted = true;
+                order_limit = u8::MAX;
+            } else if let Some(order) = stuck_order.filter(|order| *order > 0) {
+                order_limit = order;
+            } else {
                 break;
             }
-
-            compacted = true;
         }
 
         // In multi-writer mode the file's latest commit records the allocator state, for the
@@ -5134,6 +5138,83 @@ mod active_transaction_test {
         drop(writer_lock);
         assert!(probe.try_lock_range(byte_range(WRITER_BYTE)).unwrap());
         probe.unlock_range(byte_range(WRITER_BYTE)).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod compaction_test {
+    use super::{CompactionMode, Database};
+    use crate::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+    use alloc::vec;
+
+    const SMALL: TableDefinition<u64, &[u8]> = TableDefinition::new("small");
+    const LARGE: TableDefinition<u64, &[u8]> = TableDefinition::new("large");
+
+    // More large values than a pass considers, above the small pages that are in their way: a
+    // pass has to look past the pages that cannot move
+    #[test]
+    fn large_pages_do_not_hide_the_small_pages_below_them() {
+        const SMALL_ROWS: u64 = 400;
+        const LARGE_VALUES: u64 = 100;
+
+        // A leaf holds one of the small values, and a large one takes a block of four pages
+        let small_value = vec![7u8; 3_000];
+        let large_value = vec![9u8; 10_000];
+
+        let tmpfile = crate::create_tempfile();
+        let mut db = Database::create(tmpfile.path()).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut small = txn.open_table(SMALL).unwrap();
+            for key in 0..SMALL_ROWS {
+                small.insert(&key, small_value.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut large = txn.open_table(LARGE).unwrap();
+            for key in 0..LARGE_VALUES {
+                large.insert(&key, large_value.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        // Leaves a small page in most blocks of four
+        let txn = db.begin_write().unwrap();
+        {
+            let mut small = txn.open_table(SMALL).unwrap();
+            for key in (0..SMALL_ROWS).filter(|key| key % 4 != 0) {
+                small.remove(&key).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        assert!(db.compact(CompactionMode::Balanced).unwrap());
+        assert!(!db.compact(CompactionMode::Balanced).unwrap());
+
+        let txn = db.begin_write().unwrap();
+        let stats = txn.stats().unwrap();
+        txn.abort().unwrap();
+        let page_size = stats.page_size() as u64;
+        let allocated = stats.allocated_pages() * page_size;
+        let file_size = tmpfile.as_file().metadata().unwrap().len();
+        // What is left free is less than the pages of one large value, and the file's header
+        assert!(
+            file_size <= allocated + 5 * page_size,
+            "{file_size} byte file for {allocated} allocated bytes"
+        );
+
+        let txn = db.begin_read().unwrap();
+        let small = txn.open_table(SMALL).unwrap();
+        assert_eq!(small.len().unwrap(), SMALL_ROWS / 4);
+        for row in small.iter().unwrap() {
+            assert_eq!(row.unwrap().1.value(), small_value.as_slice());
+        }
+        let large = txn.open_table(LARGE).unwrap();
+        assert_eq!(large.len().unwrap(), LARGE_VALUES);
+        for row in large.iter().unwrap() {
+            assert_eq!(row.unwrap().1.value(), large_value.as_slice());
+        }
     }
 }
 
