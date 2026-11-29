@@ -631,13 +631,25 @@ impl TableTreeMut {
         }
     }
 
-    // Returns the paths to the n pages that are closest to the end of the database
+    // Returns the paths to the n pages that are closest to the end of the database, of those
+    // that `include` accepts
     // The return value is sorted, according to path.page_number()'s Ord
     pub(crate) fn highest_index_pages(
         &self,
         n: usize,
+        include: impl Fn(PageNumber) -> bool,
         output: &mut BTreeMap<PageNumber, PagePath>,
     ) -> Result {
+        let mut visitor = |path: &PagePath| {
+            if include(path.page_number()) {
+                output.insert(path.page_number(), path.clone());
+                while output.len() > n {
+                    output.pop_first();
+                }
+            }
+            Ok(())
+        };
+
         for entry in self.tree.range::<RangeFull, &str>(&(..))? {
             let entry = entry?;
             let mut definition = entry.value();
@@ -647,24 +659,14 @@ impl TableTreeMut {
                 definition.set_header(*updated_root, *updated_length);
             }
 
-            definition.visit_all_pages(self.page_allocator.resolver(), PageHint::None, |path| {
-                output.insert(path.page_number(), path.clone());
-                while output.len() > n {
-                    output.pop_first();
-                }
-                Ok(())
-            })?;
+            definition.visit_all_pages(
+                self.page_allocator.resolver(),
+                PageHint::None,
+                &mut visitor,
+            )?;
         }
 
-        self.tree.visit_all_pages(|path| {
-            output.insert(path.page_number(), path.clone());
-            while output.len() > n {
-                output.pop_first();
-            }
-            Ok(())
-        })?;
-
-        Ok(())
+        self.tree.visit_all_pages(visitor)
     }
 
     pub(crate) fn relocate_tables(
