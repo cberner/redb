@@ -595,6 +595,8 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
             let key_bytes = K::as_bytes(key);
             let query = key_bytes.as_ref();
             let page_mut = if self.page_allocator.uncommitted(root.root) {
+                // The guard may modify the path in place, so its checksums must be recomputed
+                root.checksum = DEFERRED;
                 self.page_allocator.get_page_mut(root.root)?
             } else {
                 let mut freed_pages = self.freed_pages.lock().unwrap();
@@ -649,6 +651,11 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                     accessor.child_for_key::<K>(query)
                 };
                 let child_page_mut = if self.page_allocator.uncommitted(child_page) {
+                    BranchMutator::new(page.memory_mut()).write_child_page(
+                        child_index,
+                        child_page,
+                        DEFERRED,
+                    );
                     self.page_allocator.get_page_mut(child_page)?
                 } else {
                     let mut freed_pages = self.freed_pages.lock().unwrap();
@@ -1381,6 +1388,61 @@ fn stats_helper(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A page modified in place must have DEFERRED stored for it, even if its checksum had
+    // already been computed while it was uncommitted
+    #[test]
+    fn get_mut_defers_checksums_of_in_place_path() {
+        use crate::db::TransactionGuard;
+        use crate::tree_store::{
+            AllocationPolicy, InMemoryBackend, PAGE_SIZE, TransactionalMemory,
+        };
+
+        let (mem, _writer_lock) = TransactionalMemory::new(
+            Box::new(InMemoryBackend::new()),
+            true,
+            PAGE_SIZE,
+            None,
+            0,
+            false,
+            crate::db::ConcurrencyMode::ExclusiveWriter,
+        )
+        .unwrap();
+        mem.reset_allocator_state().unwrap();
+        let page_allocator = PageAllocator::new(Arc::new(mem), AllocationPolicy::Default);
+        let mut tree: BtreeMut<u64, u64> = BtreeMut::new(
+            None,
+            Arc::new(TransactionGuard::Untracked),
+            page_allocator.clone(),
+            Arc::new(Mutex::new(vec![])),
+            Arc::new(PageTracker::ignore()),
+        );
+        for i in 0..1000u64 {
+            tree.insert(&i, &i).unwrap();
+        }
+        tree.finalize_dirty_checksums().unwrap();
+        let root = tree.get_root().unwrap();
+        assert_ne!(root.checksum, DEFERRED);
+        let child_index = {
+            let page = page_allocator.get_page(root.root, PageHint::None).unwrap();
+            assert_eq!(page.memory()[0], BRANCH);
+            let accessor = BranchAccessor::new(&page, u64::fixed_width());
+            let (child_index, child_page) =
+                accessor.child_for_key::<u64>(u64::as_bytes(&500).as_ref());
+            assert!(page_allocator.uncommitted(child_page));
+            assert_ne!(accessor.child_checksum(child_index).unwrap(), DEFERRED);
+            child_index
+        };
+
+        // The same-size value fits, so it is written into the uncommitted leaf in place
+        tree.get_mut(&500).unwrap().unwrap().insert(&5000).unwrap();
+
+        let root = tree.get_root().unwrap();
+        assert_eq!(root.checksum, DEFERRED);
+        let page = page_allocator.get_page(root.root, PageHint::None).unwrap();
+        let accessor = BranchAccessor::new(&page, u64::fixed_width());
+        assert_eq!(accessor.child_checksum(child_index).unwrap(), DEFERRED);
+    }
 
     #[test]
     fn test_page_path_cycle_detection() {
