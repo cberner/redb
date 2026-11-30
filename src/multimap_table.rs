@@ -5,7 +5,7 @@ use crate::sealed::Sealed;
 use crate::sync::Mutex;
 use crate::table::{OwnedAccessGuard, PanicGuard, ReadableTableMetadata, TableStats};
 use crate::tree_store::{
-    AllPageNumbersBtreeIter, BRANCH, Btree, BtreeCursorRange, BtreeHeader, BtreeMut,
+    AllPageNumbersBtreeIter, BRANCH, Btree, BtreeCursorRange, BtreeHeader, BtreeMut, DEFERRED,
     DynamicCollection, DynamicCollectionType, LEAF, LeafAccessor, MAX_PAIR_LENGTH,
     MAX_VALUE_LENGTH, Page, PageAllocator, PageHint, PageNumber, PageResolver, PageTracker,
     RawBtree, RawLeafBuilder, ScopedBorrow, multimap_btree_stats,
@@ -674,9 +674,8 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                         drop(page);
                         drop(guard);
 
-                        // Don't bother computing the checksum, since we're about to modify the tree
                         let mut subtree: BtreeMut<V, ()> = BtreeMut::new(
-                            Some(BtreeHeader::new(page_number, 0, num_pairs as u64)),
+                            Some(BtreeHeader::new(page_number, DEFERRED, num_pairs as u64)),
                             self.transaction.transaction_guard(),
                             self.page_allocator.clone(),
                             self.freed_pages.clone(),

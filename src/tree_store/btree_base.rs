@@ -48,7 +48,7 @@ pub(crate) const MAX_BTREE_DEPTH: usize = 128;
 
 pub(super) type Checksum = u128;
 // Dummy value. Final value will be computed during commit
-pub(super) const DEFERRED: Checksum = 999;
+pub(crate) const DEFERRED: Checksum = 999;
 
 // The key to store in a branch node between a child whose greatest key is `left` and the next,
 // whose least key is `right`. Branch keys only route lookups, so a `Key` implementation may
