@@ -3,10 +3,11 @@ use rand::prelude::SliceRandom;
 use redb::KeyRange;
 use redb::backends::{FileBackend, InMemoryBackend};
 use redb::{
-    AccessGuard, BackendError, Builder, CommitError, CompactionError, CompactionMode, Database,
-    Durability, Key, MultimapRange, MultimapTableDefinition, MultimapValue, Range,
-    ReadableDatabase, ReadableTable, ReadableTableMetadata, SetDurabilityError, StorageBackend,
-    TableDefinition, TableStats, TransactionError, Value, WriteTransaction,
+    AccessGuard, AccessGuardMut, BackendError, Builder, CommitError, CompactionError,
+    CompactionMode, Database, Durability, Key, MultimapRange, MultimapTableDefinition,
+    MultimapValue, Range, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    SetDurabilityError, StorageBackend, TableDefinition, TableStats, TransactionError, Value,
+    WriteTransaction,
 };
 use redb::{DatabaseError, ReadableMultimapTable, SavepointError, StorageError, TableError};
 use std::borrow::Borrow;
@@ -298,7 +299,10 @@ fn get_mut_growth_io_error_preserves_guard() {
         let mut table = tx.open_table(STR_TABLE).unwrap();
         let mut guard = table.get_mut("key").unwrap().unwrap();
         fail_growth.store(true, Ordering::SeqCst);
-        assert!(guard.insert("x".repeat(16 * 1024 * 1024).as_str()).is_err());
+        let too_big_for_file = "x".repeat(16 * 1024 * 1024);
+        assert!(guard.insert(too_big_for_file.as_str()).is_err());
+        assert_eq!(guard.value(), "old");
+        assert!(guard.insert(too_big_for_file.as_str()).is_err());
         assert_eq!(guard.value(), "old");
     }
     drop(tx);
@@ -5089,6 +5093,14 @@ fn compact_returns_persistent_savepoint_error_before_commit() {
 fn require_send<T: Send>(_: &T) {}
 fn require_sync<T: Sync + Send>(_: &T) {}
 
+// Only has to compile: the guard must stay covariant in its lifetime
+#[allow(dead_code)]
+fn access_guard_mut_is_covariant<'a: 'b, 'b>(
+    guard: AccessGuardMut<'a, u64>,
+) -> AccessGuardMut<'b, u64> {
+    guard
+}
+
 #[test]
 fn is_send() {
     let tmpfile = create_tempfile();
@@ -5097,9 +5109,11 @@ fn is_send() {
 
     let txn = db.begin_write().unwrap();
     {
-        let table = txn.open_table(definition).unwrap();
+        let mut table = txn.open_table(definition).unwrap();
         require_send(&table);
         require_sync(&txn);
+        table.insert(0, [].as_slice()).unwrap();
+        require_sync(&table.get_mut(0).unwrap().unwrap());
     }
     txn.commit().unwrap();
 

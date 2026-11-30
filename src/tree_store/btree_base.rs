@@ -1,6 +1,3 @@
-use crate::sync::Mutex;
-use crate::tree_store::btree::merge_freed_pages;
-use crate::tree_store::btree_mutator::MutateHelper;
 use crate::tree_store::page_store::{
     MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageImpl, PageMut, xxh3_checksum,
 };
@@ -322,123 +319,113 @@ impl<V: Value + 'static> Drop for AccessGuard<'_, V> {
     }
 }
 
+// The tree that an AccessGuardMut belongs to, without its key type
+pub(crate) trait ReplaceValue<V: Value + 'static> {
+    // Replaces the value of `key`, which must be in the tree, splitting pages as an insertion
+    // would. Returns the new value, and the index of its entry in the leaf.
+    fn replace_value<'a>(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(AccessGuardMutInPlace<'a, V>, usize)>;
+}
+
+enum MutEntry<'a, V: Value + 'static> {
+    // The value in its leaf, and the index of its entry
+    Leaf(AccessGuardMutInPlace<'a, V>, usize),
+    // A copy of the entry, as the key followed by the value, and the length of the key.
+    //
+    // A value that does not fit in its leaf is replaced by inserting it into the tree, which has
+    // to read the leaf, and then frees it. Neither is possible while the guard holds the leaf
+    // mutably, so insert() releases it first. This copy is what remains of the entry meanwhile:
+    // the key to insert, and the value for value() to return if the insertion fails. The guard is
+    // only in this state during that insertion, and after it if it failed.
+    Detached(Vec<u8>, usize),
+}
+
 pub struct AccessGuardMut<'a, V: Value + 'static> {
-    value: Option<AccessGuardMutInPlace<'a, V>>,
-    old_value: Vec<u8>,
-    key: Option<Vec<u8>>,
-    entry_index: usize,
-    page_allocator: &'a PageAllocator,
-    allocated: &'a Arc<PageTracker>,
-    root_ref: &'a mut Option<BtreeHeader>,
-    freed_pages: &'a Mutex<Vec<PageNumber>>,
-    local_freed: &'a mut Vec<PageNumber>,
+    entry: MutEntry<'a, V>,
+    tree: &'a mut (dyn ReplaceValue<V> + Send + Sync + 'static),
     key_width: Option<usize>,
-    reinsert: fn(&mut Self, &[u8]) -> Result<()>,
 }
 
 impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new<K: Key + 'static>(
+    // The page of `value` must be uncommitted
+    pub(crate) fn new(
         value: AccessGuardMutInPlace<'a, V>,
         entry_index: usize,
-        page_allocator: &'a PageAllocator,
-        allocated: &'a Arc<PageTracker>,
-        root_ref: &'a mut Option<BtreeHeader>,
-        freed_pages: &'a Mutex<Vec<PageNumber>>,
-        local_freed: &'a mut Vec<PageNumber>,
+        tree: &'a mut (dyn ReplaceValue<V> + Send + Sync + 'static),
+        key_width: Option<usize>,
     ) -> Self {
-        assert!(page_allocator.uncommitted(value.page.get_page_number()));
         AccessGuardMut {
-            value: Some(value),
-            old_value: Vec::new(),
-            key: None,
-            entry_index,
-            page_allocator,
-            allocated,
-            root_ref,
-            freed_pages,
-            local_freed,
-            key_width: K::fixed_width(),
-            // Preserve the key comparator without adding a key type to the public guard.
-            reinsert: Self::reinsert::<K>,
+            entry: MutEntry::Leaf(value, entry_index),
+            tree,
+            key_width,
         }
     }
 
     /// Access the stored value
     pub fn value(&self) -> V::SelfType<'_> {
-        if let Some(value) = &self.value {
-            V::from_bytes(&value.page.memory()[value.offset..(value.offset + value.len)])
-        } else {
-            V::from_bytes(&self.old_value)
+        match &self.entry {
+            MutEntry::Leaf(value, _) => {
+                V::from_bytes(&value.page.memory()[value.offset..(value.offset + value.len)])
+            }
+            MutEntry::Detached(entry, key_len) => V::from_bytes(&entry[*key_len..]),
         }
     }
 
     /// Replace the stored value
     pub fn insert<'v>(&mut self, value: impl Borrow<V::SelfType<'v>>) -> Result<()> {
         let value_bytes = V::as_bytes(value.borrow());
+        let value_bytes = value_bytes.as_ref();
 
         // Enforce the same size limits as the other write paths (Table::insert, the entry() API).
         // Without this, replacing a value via get_mut()/and_modify() could bypass the limit.
-        let value_len = value_bytes.as_ref().len();
+        let value_len = value_bytes.len();
         if value_len > MAX_VALUE_LENGTH {
             return Err(StorageError::ValueTooLarge(value_len));
         }
-        let key_len = if let Some(key) = &self.key {
-            key.len()
-        } else {
-            let value = self.value.as_ref().unwrap();
-            let accessor = LeafAccessor::new(value.page.memory(), self.key_width, V::fixed_width());
-            accessor.entry(self.entry_index).unwrap().key().len()
+        let key_len = match &self.entry {
+            MutEntry::Leaf(value, index) => {
+                let accessor =
+                    LeafAccessor::new(value.page.memory(), self.key_width, V::fixed_width());
+                accessor.entry(*index).unwrap().key().len()
+            }
+            MutEntry::Detached(_, key_len) => *key_len,
         };
         if value_len + key_len > MAX_PAIR_LENGTH {
             return Err(StorageError::ValueTooLarge(value_len + key_len));
         }
 
-        if let Some(value) = &mut self.value
-            && LeafMutator::sufficient_replace_inplace_space(
+        if let MutEntry::Leaf(value, index) = &mut self.entry {
+            if LeafMutator::sufficient_replace_inplace_space(
                 &value.page,
-                self.entry_index,
+                *index,
                 self.key_width,
                 V::fixed_width(),
-                value_bytes.as_ref(),
-            )
-        {
-            let mut mutator =
-                LeafMutator::new(value.page.memory_mut(), self.key_width, V::fixed_width());
-            mutator.replace(self.entry_index, value_bytes.as_ref());
+                value_bytes,
+            ) {
+                let mut mutator =
+                    LeafMutator::new(value.page.memory_mut(), self.key_width, V::fixed_width());
+                mutator.replace(*index, value_bytes);
+                let accessor =
+                    LeafAccessor::new(value.page.memory(), self.key_width, V::fixed_width());
+                value.offset = accessor.offset_of_value(*index).unwrap();
+                value.len = value_len;
+                return Ok(());
+            }
             let accessor = LeafAccessor::new(value.page.memory(), self.key_width, V::fixed_width());
-            let (start, end) = accessor.value_range(self.entry_index).unwrap();
-            value.offset = start;
-            value.len = end - start;
-            return Ok(());
+            let entry = accessor.entry(*index).unwrap();
+            self.entry = MutEntry::Detached([entry.key(), entry.value()].concat(), key_len);
         }
-        (self.reinsert)(self, value_bytes.as_ref())
-    }
 
-    fn reinsert<K: Key + 'static>(&mut self, value_bytes: &[u8]) -> Result<()> {
-        if let Some(value) = self.value.take() {
-            let accessor = LeafAccessor::new(value.page.memory(), self.key_width, V::fixed_width());
-            let entry = accessor.entry(self.entry_index).unwrap();
-            self.key.get_or_insert_with(|| entry.key().to_vec());
-            // Release the mutable page before traversing from the root. Keep value() usable
-            // if allocation or I/O fails while splitting the tree.
-            self.old_value = entry.value().to_vec();
-        }
-        let key = self.key.as_ref().unwrap();
-        let mut operation: MutateHelper<'a, '_, K, V> = MutateHelper::new(
-            self.root_ref,
-            self.page_allocator,
-            self.local_freed,
-            self.allocated,
-        );
-        let result = operation.insert_bytes(key, value_bytes);
-        merge_freed_pages(self.freed_pages, self.local_freed);
-        let (old_value, value) = result?;
-        drop(old_value);
-        let accessor = LeafAccessor::new(value.page.memory(), self.key_width, V::fixed_width());
-        self.entry_index = accessor.find_key::<K>(key).unwrap();
-        self.value = Some(value);
-        self.old_value = Vec::new();
+        // The leaf has to be rebuilt, and may have to split, as in any other insertion
+        let MutEntry::Detached(entry, _) = &self.entry else {
+            unreachable!();
+        };
+        let (value, index) = self.tree.replace_value(&entry[..key_len], value_bytes)?;
+        self.entry = MutEntry::Leaf(value, index);
+
         Ok(())
     }
 }
@@ -465,6 +452,12 @@ impl<'a, V: Value + 'static> AccessGuardMutInPlace<'a, V> {
             len,
             _value_type: PhantomData,
         }
+    }
+
+    // The index in its leaf of the entry for `key`, which this value must belong to
+    pub(super) fn entry_index<K: Key>(&self, key: &[u8]) -> usize {
+        let accessor = LeafAccessor::new(self.page.memory(), K::fixed_width(), V::fixed_width());
+        accessor.find_key::<K>(key).unwrap()
     }
 }
 

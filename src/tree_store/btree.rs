@@ -2,7 +2,8 @@ use crate::db::TransactionGuard;
 use crate::sync::Mutex;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
-    LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, PageType, branch_checksum, leaf_checksum,
+    LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, PageType, ReplaceValue, branch_checksum,
+    leaf_checksum,
 };
 use crate::tree_store::btree_cursor::{BtreeCursor, BtreeCursorMut, CursorMut, Position};
 use crate::tree_store::btree_iters::{bounds_are_empty, encode_bounds};
@@ -347,7 +348,7 @@ impl UntypedBtreeMut {
 // a whole tree descent: tables of one WriteTransaction share it and may be written from different
 // threads. Callers must merge before propagating errors, since pages queued before a failure still
 // need to be recorded for commit.
-pub(super) fn merge_freed_pages(freed_pages: &Mutex<Vec<PageNumber>>, freed: &mut Vec<PageNumber>) {
+fn merge_freed_pages(freed_pages: &Mutex<Vec<PageNumber>>, freed: &mut Vec<PageNumber>) {
     if !freed.is_empty() {
         freed_pages.lock().unwrap().append(freed);
     }
@@ -363,8 +364,10 @@ pub(crate) struct BtreeMut<K: Key + 'static, V: Value + 'static> {
     // is reused across operations that free committed pages.
     local_freed: Vec<PageNumber>,
     allocated_pages: Arc<PageTracker>,
-    _key_type: PhantomData<K>,
-    _value_type: PhantomData<V>,
+    // No K or V is stored, so these must not affect Send and Sync: AccessGuardMut, which has no
+    // key type, holds the tree as a Send + Sync trait object
+    _key_type: PhantomData<fn() -> K>,
+    _value_type: PhantomData<fn() -> V>,
 }
 
 impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
@@ -612,36 +615,30 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                 root.checksum = DEFERRED;
                 new_page
             };
-            let Some((value, entry_index)) = self.get_mut_helper(page_mut, query)? else {
-                return Ok(None);
-            };
-            Ok(Some(AccessGuardMut::new::<K>(
-                value,
-                entry_index,
-                &self.page_allocator,
-                &self.allocated_pages,
-                &mut self.root,
-                &self.freed_pages,
-                &mut self.local_freed,
-            )))
+            self.get_mut_helper(page_mut, query)
         } else {
             Ok(None)
         }
     }
 
     fn get_mut_helper<'txn>(
-        &self,
+        &'txn mut self,
         mut page: PageMut<'txn>,
         query: &[u8],
-    ) -> Result<Option<(AccessGuardMutInPlace<'txn, V>, usize)>> {
+    ) -> Result<Option<AccessGuardMut<'txn, V>>> {
         let node_mem = page.memory();
         match node_mem[0] {
             LEAF => {
                 let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                 if let Some(entry_index) = accessor.find_key::<K>(query) {
                     let (start, end) = accessor.value_range(entry_index).unwrap();
-                    let guard = AccessGuardMutInPlace::new(page, start, end - start);
-                    Ok(Some((guard, entry_index)))
+                    let value = AccessGuardMutInPlace::new(page, start, end - start);
+                    Ok(Some(AccessGuardMut::new(
+                        value,
+                        entry_index,
+                        self,
+                        K::fixed_width(),
+                    )))
                 } else {
                     Ok(None)
                 }
@@ -893,6 +890,26 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> BtreeMut<K, V> {
         merge_freed_pages(&self.freed_pages, &mut self.local_freed);
         let (_, guard) = result?;
         Ok(guard)
+    }
+}
+
+impl<K: Key + 'static, V: Value + 'static> ReplaceValue<V> for BtreeMut<K, V> {
+    fn replace_value<'a>(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(AccessGuardMutInPlace<'a, V>, usize)> {
+        let mut operation: MutateHelper<'a, '_, K, V> = MutateHelper::new(
+            &mut self.root,
+            &self.page_allocator,
+            &mut self.local_freed,
+            &self.allocated_pages,
+        );
+        let result = operation.insert_bytes(key, value);
+        merge_freed_pages(&self.freed_pages, &mut self.local_freed);
+        let (_, guard) = result?;
+        let index = guard.entry_index::<K>(key);
+        Ok((guard, index))
     }
 }
 
