@@ -4,6 +4,7 @@ use crate::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use crate::transaction_tracker::TransactionId;
 use crate::tree_store::page_store::base::PageHint;
 use crate::tree_store::page_store::lru_cache::LRUCache;
+use crate::tree_store::page_store::prefetch::{PREFETCH_BYTES, prefetch};
 use crate::{CacheStats, Result, StorageError};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -789,6 +790,8 @@ impl PagedCachedFile {
                 #[cfg(feature = "cache_metrics")]
                 self.reads_hits.fetch_add(1, Ordering::Release);
                 debug_assert_eq!(cached.len(), len);
+                // Before the clone, which waits on the first of these bytes
+                prefetch(cached, 0, PREFETCH_BYTES);
                 return Ok(cached.clone());
             }
         }
@@ -800,6 +803,8 @@ impl PagedCachedFile {
                 #[cfg(feature = "cache_metrics")]
                 self.reads_hits.fetch_add(1, Ordering::Release);
                 debug_assert_eq!(cached.len(), len);
+                // Before the clone, which waits on the first of these bytes
+                prefetch(cached, 0, PREFETCH_BYTES);
                 return Ok(cached.clone());
             }
         }

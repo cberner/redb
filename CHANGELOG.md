@@ -5,6 +5,8 @@
   file holds values larger than a page along with smaller ones
 * Split B-tree pages when values grow through `get_mut()` or `entry().and_modify()`, avoiding
   excessive writes and a possible panic when many large values share a leaf page.
+* Improve performance of lookups and range scans, most of all when the database is larger than
+  the CPU cache
 
 ## 5.0.0 - 2026-11-18
 

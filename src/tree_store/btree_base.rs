@@ -1,5 +1,6 @@
 use crate::tree_store::page_store::{
-    MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageImpl, PageMut, xxh3_checksum,
+    MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PREFETCH_BYTES, Page, PageImpl, PageMut, prefetch,
+    xxh3_checksum,
 };
 use crate::tree_store::{PageAllocator, PageNumber, PageTracker};
 use crate::types::{Key, MutInPlaceValue, Value};
@@ -17,6 +18,16 @@ use core::ops::Range;
 
 pub(crate) const LEAF: u8 = 1;
 pub(crate) const BRANCH: u8 = 2;
+
+// The number of keys, of `count` that take up `keys_len` bytes, to prefetch together
+fn prefetch_window(count: usize, keys_len: usize) -> usize {
+    if keys_len <= PREFETCH_BYTES {
+        count
+    } else {
+        // Rounded down, but a search always has at least one key left to read
+        (PREFETCH_BYTES * count / keys_len).max(1)
+    }
+}
 
 // The page type byte as read from disk. Traversals that may run on pages whose checksum has not
 // been verified decode it with this, so a corrupt byte is reported rather than hit as unreachable.
@@ -532,12 +543,30 @@ impl<'a> LeafAccessor<'a> {
         }
     }
 
+    // Prefetches the keys of entries [start, end), which must not be empty
+    fn prefetch_keys(&self, start: usize, end: usize) {
+        if let (Some(first), Some(last)) = (self.key_start(start), self.key_end(end - 1)) {
+            prefetch(self.page, first, last);
+        }
+    }
+
     pub(crate) fn position<K: Key>(&self, query: &[u8]) -> (usize, bool) {
         // inclusive
         let mut min_entry = 0;
         // inclusive. Start past end, since it might be positioned beyond the end of the leaf
         let mut max_entry = self.num_pairs();
+        let window = match max_entry.checked_sub(1).and_then(|last| self.key_end(last)) {
+            Some(keys_end) => {
+                prefetch_window(max_entry, keys_end.saturating_sub(self.key_section_start()))
+            }
+            None => 0,
+        };
+        let mut prefetched = false;
         while min_entry < max_entry {
+            if !prefetched && max_entry - min_entry <= window {
+                self.prefetch_keys(min_entry, max_entry);
+                prefetched = true;
+            }
             let mid = min_entry.midpoint(max_entry);
             let key = self.key_unchecked(mid);
             match K::compare(query, key) {
@@ -1889,10 +1918,37 @@ impl<'b, T: Page> BranchAccessor<'b, T> {
         self.key_end(self.num_keys() - 1).unwrap()
     }
 
+    // Prefetches keys [start, end), which must not be empty
+    fn prefetch_keys(&self, start: usize, end: usize) {
+        if let Some(last) = self.key_end(end - 1) {
+            prefetch(self.page.memory(), self.key_offset(start), last);
+        }
+    }
+
     pub(super) fn child_for_key<K: Key>(&self, query: &[u8]) -> (usize, PageNumber) {
         let mut min_child = 0; // inclusive
         let mut max_child = self.num_keys(); // inclusive
+        let window = if max_child == 0 {
+            0
+        } else {
+            let keys_start = self.key_section_start();
+            if self.fixed_key_size.is_none() {
+                // The offsets that locate the keys
+                prefetch(
+                    self.page.memory(),
+                    keys_start - size_of::<u32>() * max_child,
+                    keys_start.min(keys_start - size_of::<u32>() * max_child + PREFETCH_BYTES),
+                );
+            }
+            let keys_end = self.key_end(max_child - 1).unwrap_or(keys_start);
+            prefetch_window(max_child, keys_end.saturating_sub(keys_start))
+        };
+        let mut prefetched = false;
         while min_child < max_child {
+            if !prefetched && max_child - min_child <= window {
+                self.prefetch_keys(min_child, max_child);
+                prefetched = true;
+            }
             let mid = min_child.midpoint(max_child);
             match K::compare(query, self.key(mid).unwrap()) {
                 Ordering::Less => {

@@ -11,6 +11,7 @@ pub(crate) mod header;
 mod layout;
 mod lru_cache;
 pub(crate) mod page_manager;
+mod prefetch;
 mod region;
 mod savepoint;
 #[allow(clippy::pedantic, dead_code)]
@@ -28,6 +29,7 @@ pub(crate) use page_manager::{
     AllocationPolicy, FILE_FORMAT_VERSION3, HeaderGuard, PageAllocator, PageResolver, ShrinkPolicy,
     TransactionalMemory, WriterLock, xxh3_checksum,
 };
+pub(crate) use prefetch::{PREFETCH_BYTES, prefetch};
 pub use savepoint::Savepoint;
 pub(crate) use savepoint::SerializedSavepoint;
 
