@@ -1,13 +1,13 @@
 # redb - Changelog
 
 ## 5.0.1 - 2026-XX-XX
-* Change `Builder::set_check_integrity_on_open()` to apply to read-only opens as well. They verify
-  the file without writing to it, and fail with `StorageError::Corrupted` if it is damaged. A
-  read-only open with this setting enabled now reads the whole file.
-* Fix `compact()` leaving free space in the file, which further calls did not return, when the
-  file holds values larger than a page along with smaller ones
-* Split B-tree pages when values grow through `get_mut()` or `entry().and_modify()`, avoiding
-  excessive writes and a possible panic when many large values share a leaf page.
+* Change `Builder::set_check_integrity_on_open()` to apply to read-only opens (i.e. `open_read_only()`
+  and `open_read_only_with_backend()`). They now fail with `StorageError::Corrupted` if the file
+  is damaged or needs repair.
+* Fix an issue where `compact()` could leave free space in the file, when the file holds values
+  larger than a page along with smaller ones.
+* Fix a panic which could occur when inserting very large values via `get_mut()` or `entry().and_modify()`.
+* Improve performance of `Durability::None` commits.
 
 ## 5.0.0 - 2026-11-18
 
