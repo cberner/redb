@@ -2,7 +2,8 @@
 //! Corrupts a committed database and checks that opening it with
 //! `set_check_integrity_on_open(true)`, then `check_integrity()`, restoring each persistent
 //! savepoint, and reading and writing after a successful repair, return `Ok` or `Err` and never
-//! panic.
+//! panic. The same goes for opening it read-only with that setting, and reading it if the open
+//! succeeds.
 //!
 //! The pristine database is built once per process and holds every structure a repair walks: a
 //! fixed-width table and a variable-width table, both deep enough for branch pages, values that
@@ -230,6 +231,14 @@ fn apply(bytes: &mut Vec<u8>, mutation: &Mutation) {
 // those as crashes.
 fn exercise(bytes: Vec<u8>) {
     let storage = Arc::new(RwLock::new(bytes));
+    // Before the writable open, which may repair the file
+    if let Ok(db) = Database::builder()
+        .set_cache_size(CACHE_SIZE)
+        .set_check_integrity_on_open(true)
+        .open_read_only_with_backend(MemoryBackend(storage.clone()))
+    {
+        read_everything(&db);
+    }
     let mut db = match Database::builder()
         .set_cache_size(CACHE_SIZE)
         .set_check_integrity_on_open(true)
@@ -244,7 +253,7 @@ fn exercise(bytes: Vec<u8>) {
     write_something(&db);
 }
 
-fn read_everything(db: &Database) {
+fn read_everything(db: &impl ReadableDatabase) {
     let txn = match db.begin_read() {
         Ok(txn) => txn,
         Err(_) => return,

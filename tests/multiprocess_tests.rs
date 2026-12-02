@@ -101,10 +101,98 @@ mod shared_reader {
             file.write_all(&[0u8; 8]).unwrap();
             drop(file);
 
-            let reader = shared(mode).open_read_only(tmpfile.path()).unwrap();
-            assert_eq!(value(&reader), 7, "{mode:?}");
+            // Nor do they bound the walk of an integrity check
+            for check in [false, true] {
+                let reader = shared(mode)
+                    .set_check_integrity_on_open(check)
+                    .open_read_only(tmpfile.path())
+                    .unwrap();
+                assert_eq!(value(&reader), 7, "{mode:?}");
+            }
             // Its close would rewrite the header, which is not what this tests
             std::mem::forget(writer);
+        }
+    }
+
+    /// A reader that checks integrity verifies the commit it opens on, under the writer that may
+    /// go on to replace it, and follows that writer like any other reader
+    #[test]
+    fn a_shared_reader_checks_integrity_beside_a_writer() {
+        for &mode in shared_modes() {
+            let tmpfile = tempfile::NamedTempFile::new().unwrap();
+            let writer = create(tmpfile.path(), mode);
+            // Enough entries that the table's tree has branch pages
+            let write = writer.begin_write().unwrap();
+            {
+                let mut table = write.open_table(TABLE).unwrap();
+                for key in 1..5_000 {
+                    table.insert(key, key).unwrap();
+                }
+            }
+            write.commit().unwrap();
+
+            let reader = shared(mode)
+                .set_check_integrity_on_open(true)
+                .open_read_only(tmpfile.path())
+                .unwrap();
+            assert_eq!(value(&reader), 0, "{mode:?}");
+
+            let write = writer.begin_write().unwrap();
+            {
+                let mut table = write.open_table(TABLE).unwrap();
+                table.insert(0, 1).unwrap();
+            }
+            write.commit().unwrap();
+            assert_eq!(value(&reader), 1, "{mode:?}");
+        }
+    }
+
+    /// The check covers the tables a reader reads, wherever in them the damage is
+    #[test]
+    fn a_shared_reader_that_checks_integrity_rejects_a_damaged_table() {
+        const PAGE_SIZE: usize = 4096;
+
+        for &mode in shared_modes() {
+            let tmpfile = tempfile::NamedTempFile::new().unwrap();
+            let writer = create(tmpfile.path(), mode);
+            let write = writer.begin_write().unwrap();
+            {
+                let mut table = write.open_table(TABLE).unwrap();
+                for key in 1..5_000 {
+                    table.insert(key, key).unwrap();
+                }
+            }
+            write.commit().unwrap();
+            drop(writer);
+            let pristine = std::fs::read(tmpfile.path()).unwrap();
+
+            let mut opened = 0;
+            let mut corrupted = 0;
+            for page in 1..pristine.len() / PAGE_SIZE {
+                let mut data = pristine.clone();
+                data[page * PAGE_SIZE + PAGE_SIZE / 2] ^= 0x10;
+                std::fs::write(tmpfile.path(), &data).unwrap();
+                match shared(mode)
+                    .set_check_integrity_on_open(true)
+                    .open_read_only(tmpfile.path())
+                {
+                    Ok(reader) => {
+                        let read = reader.begin_read().unwrap();
+                        let table = read.open_table(TABLE).unwrap();
+                        for (expected, entry) in table.iter().unwrap().enumerate() {
+                            let (key, value) = entry.unwrap();
+                            assert_eq!(key.value(), expected as u64);
+                            assert_eq!(value.value(), expected as u64);
+                        }
+                        opened += 1;
+                    }
+                    Err(DatabaseError::Storage(StorageError::Corrupted(_))) => corrupted += 1,
+                    Err(err) => panic!("{mode:?}: page {page}: {err:?}"),
+                }
+            }
+            // Pages outside the tables tolerate a flip, pages of the tables do not
+            assert!(opened > 0, "{mode:?}");
+            assert!(corrupted > 0, "{mode:?}");
         }
     }
 

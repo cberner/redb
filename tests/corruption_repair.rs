@@ -4,14 +4,17 @@
 //! and the reads after it handle, and it must never panic. A panic fails these tests by itself, so
 //! the assertions below only check the outcomes that must occur.
 //!
+//! A read-only open with the setting runs the same check, and fails where the writable open would
+//! repair. A file it accepts must then read without an error, and it must not change the file.
+//!
 //! Checksums make most corruption equivalent: any change inside the checksummed part of a page is
 //! rejected the same way. The variants below therefore concentrate on the bytes with their own
 //! parsing logic, the file header and the page headers, plus the structural damage a flip cannot
 //! express: truncation, a zeroed page, and pages swapped with each other.
 
 use redb::{
-    Database, DatabaseError, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable,
-    ReadableTable, ReadableTableMetadata, StorageError, TableDefinition,
+    Database, DatabaseError, MultimapTableDefinition, ReadOnlyDatabase, ReadableDatabase,
+    ReadableMultimapTable, ReadableTable, ReadableTableMetadata, StorageError, TableDefinition,
 };
 use std::fs;
 use std::hint::black_box;
@@ -102,7 +105,7 @@ fn build_database(path: &Path) {
     txn.commit().unwrap();
 }
 
-fn read_everything(db: &Database) {
+fn read_everything(db: &impl ReadableDatabase) {
     let Ok(txn) = db.begin_read() else {
         return;
     };
@@ -144,6 +147,50 @@ fn read_everything(db: &Database) {
     }
 }
 
+// As `read_everything`, for a file that passed the check of a read-only open: nothing in it is
+// left for a read to fail on
+fn read_everything_intact(db: &ReadOnlyDatabase) {
+    let txn = db.begin_read().unwrap();
+    let fixed = txn.open_table(FIXED).unwrap();
+    let mut entries = 0;
+    for entry in fixed.iter().unwrap() {
+        let (key, value) = entry.unwrap();
+        assert_eq!(
+            value.value(),
+            key.value().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        );
+        entries += 1;
+    }
+    assert_eq!(entries, fixed.len().unwrap());
+    let variable = txn.open_table(VARIABLE).unwrap();
+    for entry in variable.iter().unwrap() {
+        let (key, value) = entry.unwrap();
+        black_box((key.value(), value.value()));
+    }
+    let multimap = txn.open_multimap_table(MULTIMAP).unwrap();
+    for entry in multimap.iter().unwrap() {
+        let (key, values) = entry.unwrap();
+        black_box(key.value());
+        for value in values {
+            black_box(value.unwrap().value());
+        }
+    }
+}
+
+fn open_read_only_checked(path: &Path) -> Outcome {
+    match Database::builder()
+        .set_check_integrity_on_open(true)
+        .open_read_only(path)
+    {
+        Ok(db) => {
+            read_everything_intact(&db);
+            Outcome::Opened
+        }
+        Err(DatabaseError::Storage(StorageError::Corrupted(_))) => Outcome::Corrupted,
+        Err(_) => Outcome::OtherError,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     // The repair accepted the file; `check_integrity()` and a full read then ran on it
@@ -157,7 +204,11 @@ enum Outcome {
 // cover were hit.
 fn open_corrupted(path: &Path, data: &[u8]) -> Outcome {
     fs::write(path, data).unwrap();
-    match Database::builder()
+    // Before the writable open, which may repair the file. A read-only open cannot, so the file it
+    // accepts is one the writable open accepts too, and it leaves the file as it was.
+    let read_only = open_read_only_checked(path);
+    assert_eq!(fs::read(path).unwrap(), data);
+    let outcome = match Database::builder()
         .set_check_integrity_on_open(true)
         .open(path)
     {
@@ -168,7 +219,11 @@ fn open_corrupted(path: &Path, data: &[u8]) -> Outcome {
         }
         Err(DatabaseError::Storage(StorageError::Corrupted(_))) => Outcome::Corrupted,
         Err(_) => Outcome::OtherError,
+    };
+    if read_only == Outcome::Opened {
+        assert_eq!(outcome, Outcome::Opened);
     }
+    outcome
 }
 
 fn count(outcomes: &[Outcome], outcome: Outcome) -> usize {
@@ -326,4 +381,90 @@ fn check_integrity_on_open_survives_zeroed_and_swapped_pages() {
         outcomes.push(open_corrupted(tmpfile.path(), &data));
     }
     assert!(count(&outcomes, Outcome::Corrupted) > 0, "{outcomes:?}");
+}
+
+#[test]
+fn check_integrity_on_read_only_open_opens_an_intact_database() {
+    let tmpfile = create_tempfile();
+    build_database(tmpfile.path());
+    let pristine = fs::read(tmpfile.path()).unwrap();
+
+    let db = Database::builder()
+        .set_check_integrity_on_open(true)
+        .open_read_only(tmpfile.path())
+        .unwrap();
+    read_everything_intact(&db);
+    let txn = db.begin_read().unwrap();
+    assert_eq!(
+        txn.open_table(FIXED).unwrap().len().unwrap(),
+        FIXED_ENTRIES - FIXED_ENTRIES.div_ceil(3)
+    );
+    assert_eq!(
+        txn.open_multimap_table(MULTIMAP)
+            .unwrap()
+            .get(u32::MAX)
+            .unwrap()
+            .count(),
+        640
+    );
+    drop(txn);
+    drop(db);
+
+    assert_eq!(fs::read(tmpfile.path()).unwrap(), pristine);
+}
+
+// Reads do not verify checksums, so a plain open returns a damaged value as if it were sound
+#[test]
+fn check_integrity_on_read_only_open_rejects_what_a_plain_open_trusts() {
+    let tmpfile = create_tempfile();
+    build_database(tmpfile.path());
+    let mut data = fs::read(tmpfile.path()).unwrap();
+
+    // One flip in every copy of the value of "large-2", including the one a savepoint keeps
+    let mut damaged = 0;
+    let mut start = 0;
+    while start < data.len() {
+        let len = data[start..].iter().take_while(|byte| **byte == 2).count();
+        if len >= PAGE_SIZE {
+            data[start + len / 2] ^= 0x10;
+            damaged += 1;
+        }
+        start += len.max(1);
+    }
+    assert!(damaged > 0);
+    fs::write(tmpfile.path(), &data).unwrap();
+
+    let db = ReadOnlyDatabase::open(tmpfile.path()).unwrap();
+    let txn = db.begin_read().unwrap();
+    let variable = txn.open_table(VARIABLE).unwrap();
+    let value = variable.get("large-2").unwrap().unwrap().value().to_vec();
+    assert_eq!(value.len(), 6 * PAGE_SIZE);
+    assert_ne!(value, vec![2u8; 6 * PAGE_SIZE]);
+    drop(variable);
+    drop(txn);
+    drop(db);
+
+    assert_eq!(open_read_only_checked(tmpfile.path()), Outcome::Corrupted);
+}
+
+// The check does not stand in for a repair: a file that needs one is refused as it is without the
+// setting
+#[test]
+fn check_integrity_on_read_only_open_refuses_a_database_that_needs_repair() {
+    let tmpfile = create_tempfile();
+    build_database(tmpfile.path());
+    let mut data = fs::read(tmpfile.path()).unwrap();
+    // The god byte's recovery-required bit, which a clean shutdown clears
+    data[9] |= 2;
+    fs::write(tmpfile.path(), &data).unwrap();
+
+    for check in [false, true] {
+        assert!(matches!(
+            Database::builder()
+                .set_check_integrity_on_open(check)
+                .open_read_only(tmpfile.path()),
+            Err(DatabaseError::RepairAborted)
+        ));
+        assert_eq!(fs::read(tmpfile.path()).unwrap(), data);
+    }
 }
