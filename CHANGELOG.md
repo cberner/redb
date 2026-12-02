@@ -1,6 +1,6 @@
 # redb - Changelog
 
-## 5.0.1 - 2026-XX-XX
+## 5.0.1 - 2026-12-02
 * Change `Builder::set_check_integrity_on_open()` to apply to read-only opens (i.e. `open_read_only()`
   and `open_read_only_with_backend()`). They now fail with `StorageError::Corrupted` if the file
   is damaged or needs repair.
