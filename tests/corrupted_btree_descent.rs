@@ -132,6 +132,14 @@ fn cyclic_branch_pointer_is_reported_rather_than_overflowing_the_stack() {
     }
     std::fs::write(tmpfile.path(), &data).unwrap();
 
+    // An open that checks integrity refuses the file, rather than leaving the cycle to the reads
+    assert!(matches!(
+        redb::Database::builder()
+            .set_check_integrity_on_open(true)
+            .open_read_only(tmpfile.path()),
+        Err(redb::DatabaseError::Storage(StorageError::Corrupted(_)))
+    ));
+
     let db = ReadOnlyDatabase::open(tmpfile.path()).unwrap();
     let txn = db.begin_read().unwrap();
     let table = txn.open_table(T).unwrap();

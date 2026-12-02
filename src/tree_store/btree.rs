@@ -966,7 +966,7 @@ impl RawBtree {
     pub(crate) fn verify_checksum(&self) -> Result<bool> {
         if let Some(header) = self.root {
             let mut visited = Vec::new();
-            let mut budget = self.mem.page_capacity();
+            let mut budget = self.mem.page_capacity()?;
             self.verify_checksum_helper(header.root, header.checksum, &mut visited, &mut budget)
         } else {
             Ok(true)
@@ -1645,7 +1645,7 @@ mod tests {
         }
 
         let resolver = PageResolver::new(mem);
-        assert!(resolver.page_capacity() < (1 << (levels + 1)) - 1);
+        assert!(resolver.page_capacity().unwrap() < (1 << (levels + 1)) - 1);
         let header = BtreeHeader {
             root: child.0,
             checksum: child.1,
@@ -1653,5 +1653,95 @@ mod tests {
         };
         let raw_btree = RawBtree::new(Some(header), Some(8), Some(8), resolver, PageHint::None);
         assert!(!raw_btree.verify_checksum().unwrap());
+    }
+
+    // A page that two parents share verifies, since each records the checksum the page has. A
+    // read-only open that checks integrity must still reject it: with enough levels of sharing,
+    // a scan of such a tree does not end
+    #[cfg(feature = "std")]
+    #[test]
+    fn check_integrity_on_read_only_open_rejects_a_shared_page() {
+        use crate::db::ConcurrencyMode;
+        use crate::transaction_tracker::TransactionId;
+        use crate::tree_store::btree_base::{RawBranchBuilder, RawLeafBuilder};
+        use crate::tree_store::file_backend::FileBackend;
+        use crate::tree_store::{
+            AllocationPolicy, InternalTableDefinition, PAGE_SIZE, ShrinkPolicy, TableType,
+            TransactionalMemory,
+        };
+        use crate::{Database, DatabaseError, StorageError};
+
+        let tmpfile = crate::create_tempfile();
+        let (mem, writer_lock) = TransactionalMemory::new(
+            Box::new(FileBackend::from_file(tmpfile.reopen().unwrap())),
+            true,
+            PAGE_SIZE,
+            None,
+            0,
+            false,
+            ConcurrencyMode::ExclusiveWriter,
+        )
+        .unwrap();
+        mem.reset_allocator_state().unwrap();
+        let mem = Arc::new(mem);
+        let page_allocator = PageAllocator::new(mem.clone(), AllocationPolicy::Default);
+        let allocated_pages = PageTracker::new_tracking();
+
+        // The table tree: a branch whose two children are the same leaf, which defines one table
+        let name = b"t";
+        let definition = InternalTableDefinition::new::<u64, u64>(TableType::Normal, None, 0);
+        let definition = InternalTableDefinition::as_bytes(&definition);
+        let mut leaf = page_allocator
+            .allocate(PAGE_SIZE, &allocated_pages)
+            .unwrap();
+        {
+            let mut builder = RawLeafBuilder::new(leaf.memory_mut(), 1, None, None, name.len());
+            builder.append(name, &definition);
+        }
+        let leaf_number = leaf.get_page_number();
+        let leaf_checksum = leaf_checksum(&leaf, None, None).unwrap();
+        drop(leaf);
+        let mut branch = page_allocator
+            .allocate(PAGE_SIZE, &allocated_pages)
+            .unwrap();
+        {
+            let mut builder = RawBranchBuilder::new(branch.memory_mut(), 1, None);
+            builder.write_first_page(leaf_number, leaf_checksum);
+            builder.write_nth_key(name, leaf_number, leaf_checksum, 0);
+        }
+        // A walk reaches the table once through each child, so this is the count it finds
+        let root = BtreeHeader::new(
+            branch.get_page_number(),
+            branch_checksum(&branch, None).unwrap(),
+            2,
+        );
+        drop(branch);
+        mem.commit(
+            Some(root),
+            None,
+            TransactionId::new(1),
+            true,
+            ShrinkPolicy::Never,
+            None,
+        )
+        .unwrap();
+
+        // Every checksum is the one its parent records
+        assert!(Database::verify_primary_checksums(mem.clone()).unwrap());
+        mem.close(None).unwrap();
+        drop(page_allocator);
+        drop(mem);
+        drop(writer_lock);
+
+        let Err(err) = Database::builder()
+            .set_check_integrity_on_open(true)
+            .open_read_only(tmpfile.path())
+        else {
+            panic!("opened a table tree with a shared page");
+        };
+        let DatabaseError::Storage(StorageError::Corrupted(message)) = err else {
+            panic!("expected Corrupted, got {err:?}");
+        };
+        assert!(message.contains("already allocated"), "{message}");
     }
 }

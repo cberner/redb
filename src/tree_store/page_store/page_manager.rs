@@ -119,9 +119,9 @@ impl PageResolver {
         self.mem.count_allocated_pages()
     }
 
-    // The number of pages the database's layout holds, which no tree in it can exceed
-    pub(crate) fn page_capacity(&self) -> u64 {
-        self.mem.get_layout().usable_bytes() / u64::from(self.mem.page_size)
+    // The number of pages the database holds, which no tree in it can exceed
+    pub(crate) fn page_capacity(&self) -> Result<u64> {
+        self.mem.page_capacity()
     }
 }
 
@@ -2323,6 +2323,18 @@ impl TransactionalMemory {
 
     pub(crate) fn get_layout(&self) -> DatabaseLayout {
         self.state.lock().unwrap().header.layout()
+    }
+
+    // The number of pages the database holds. A shared reader does not validate the layout, which
+    // the file may also have outgrown since the open read it, so there the file's length bounds
+    // the count.
+    pub(crate) fn page_capacity(&self) -> Result<u64> {
+        let page_size = u64::from(self.page_size);
+        if self.read_only && self.concurrency_mode.is_multi_process_writable() {
+            return Ok(self.storage.raw_file_len()? / page_size);
+        }
+
+        Ok(self.get_layout().usable_bytes() / page_size)
     }
 
     // Free all pages allocated by the aborted transaction before rolling back growth. Freeing pages

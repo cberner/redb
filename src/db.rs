@@ -687,6 +687,11 @@ impl ReadableDatabase for ReadOnlyDatabase {
 
 impl ReadOnlyDatabase {
     /// Opens an existing redb database.
+    ///
+    /// The open trusts the file: if it was corrupted outside redb, the open and the reads after
+    /// it may panic, or take time out of proportion to the size of the file.
+    /// [`Builder::set_check_integrity_on_open`] reports corruption as
+    /// [`StorageError::Corrupted`] instead.
     #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>) -> Result<ReadOnlyDatabase, DatabaseError> {
         Builder::new().open_read_only(path)
@@ -708,6 +713,7 @@ impl ReadOnlyDatabase {
         region_size: Option<u64>,
         cache_size: usize,
         concurrency_mode: ConcurrencyMode,
+        check_integrity: bool,
     ) -> Result<Self, DatabaseError> {
         #[cfg(feature = "logging")]
         let file_path = format!("{:?}", &file);
@@ -723,29 +729,70 @@ impl ReadOnlyDatabase {
             concurrency_mode,
         )?;
         let mem = Arc::new(mem);
-        // A reader beside a multi-process writer never allocates, so it loads no allocator state
-        if !concurrency_mode.is_multi_process_writable() {
+        let next_transaction_id = mem.get_last_committed_transaction_id()?.next();
+        let transaction_tracker = Arc::new(TransactionTracker::new(next_transaction_id));
+        if concurrency_mode.is_multi_process_writable() {
+            // A reader beside a multi-process writer never allocates, so it loads no allocator
+            // state
+            if check_integrity {
+                Self::verify_latest_commit(&mem, &transaction_tracker)?;
+            }
+        } else {
+            // An integrity check verifies the file before the unverified read of the system tree
+            // that finding the recorded allocator state takes
+            if check_integrity {
+                Database::rebuild_verified_allocator_state(&mem)?;
+            }
             // If the last transaction used 2-phase commit and updated the allocator state table, then
             // we can just load the allocator state from there. Otherwise, we need a full repair
-            if let Some(tree) = Database::get_allocator_state_table(&mem)? {
-                mem.load_allocator_state(&tree)?;
-            } else {
-                #[cfg(feature = "logging")]
-                warn!(
-                    "Database {:?} not shutdown cleanly. Repair required",
-                    &file_path
-                );
-                return Err(DatabaseError::RepairAborted);
+            match Database::get_allocator_state_table(&mem)? {
+                // The check rebuilt the state that would be loaded
+                Some(_) if check_integrity => {}
+                Some(tree) => mem.load_allocator_state(&tree)?,
+                None => {
+                    #[cfg(feature = "logging")]
+                    warn!(
+                        "Database {:?} not shutdown cleanly. Repair required",
+                        &file_path
+                    );
+                    return Err(DatabaseError::RepairAborted);
+                }
             }
         }
 
-        let next_transaction_id = mem.get_last_committed_transaction_id()?.next();
-        let db = Self {
+        Ok(Self {
             mem,
-            transaction_tracker: Arc::new(TransactionTracker::new(next_transaction_id)),
-        };
+            transaction_tracker,
+        })
+    }
 
-        Ok(db)
+    // Verifies the latest commit as a read transaction sees it. Another process may be writing
+    // to the file, so neither the system tree nor the allocator state can be checked: only a
+    // snapshot's data tree is kept from being reclaimed while it is walked.
+    fn verify_latest_commit(
+        mem: &Arc<TransactionalMemory>,
+        transaction_tracker: &Arc<TransactionTracker>,
+    ) -> Result {
+        let (guard, root) = TransactionGuard::allocate_read(transaction_tracker.clone(), mem)?;
+        let tables = TableTree::new(
+            root,
+            PageHint::None,
+            Arc::new(guard),
+            PageResolver::new(mem.clone()),
+        )?;
+        if !tables.verify_checksums()? {
+            return Err(StorageError::Corrupted(
+                "Committed trees are corrupted".to_string(),
+            ));
+        }
+        // Stored in the commit slot rather than in a page, so no page checksum covers it
+        if tables.count_tables()? != root.map_or(0, |header| header.length) {
+            return Err(StorageError::Corrupted(
+                "Committed table counts do not match the database trees".to_string(),
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -1711,24 +1758,33 @@ impl Database {
             #[cfg(debug_assertions)]
             Self::mark_allocated_page_for_debug(mem)?;
         } else {
-            if !Self::verify_primary_checksums(mem.clone())? {
-                return Err(StorageError::Corrupted(
-                    "Cannot rebuild allocator state: committed trees are corrupted".to_string(),
-                ));
-            }
-            // Freed-page tables retain the pages that readers and persistent savepoints still
-            // reference. Rebuilding must keep those allocated as well as the current trees.
-            let roots = Self::rebuild_allocator_state(mem, &|_| {})
-                .map_err(DatabaseError::into_storage_error_or_corrupted)?;
-            if roots != [mem.get_data_root(), mem.get_system_root()] {
-                return Err(StorageError::Corrupted(
-                    "Committed table counts do not match the database trees".to_string(),
-                ));
-            }
+            Self::rebuild_verified_allocator_state(mem)?;
         }
         // Loaded or rebuilt, this state holds none of the pages leaked by a transaction that
         // was dropped while a panic unwound. The next commit can record it again.
         mem.clear_needs_repair();
+
+        Ok(())
+    }
+
+    // Verifies the committed trees and rebuilds the allocator state from them, without writing to
+    // the file. The checksums alone would accept a page that two parents share; the rebuild
+    // rejects one, since it finds the page already allocated.
+    fn rebuild_verified_allocator_state(mem: &Arc<TransactionalMemory>) -> Result {
+        if !Self::verify_primary_checksums(mem.clone())? {
+            return Err(StorageError::Corrupted(
+                "Committed trees are corrupted".to_string(),
+            ));
+        }
+        // Freed-page tables retain the pages that readers and persistent savepoints still
+        // reference. Rebuilding must keep those allocated as well as the current trees.
+        let roots = Self::rebuild_allocator_state(mem, &|_| {})
+            .map_err(DatabaseError::into_storage_error_or_corrupted)?;
+        if roots != [mem.get_data_root(), mem.get_system_root()] {
+            return Err(StorageError::Corrupted(
+                "Committed table counts do not match the database trees".to_string(),
+            ));
+        }
 
         Ok(())
     }
@@ -2384,7 +2440,15 @@ impl Builder {
     /// rebuilt. A file altered since redb last wrote it fails to open with
     /// [`StorageError::Corrupted`] instead of being trusted, where a plain open may panic.
     ///
-    /// The check reads the whole file and commits, so it does not apply to read-only opens.
+    /// A read-only open runs the same verification, but cannot repair: it does not write to the
+    /// file, and fails with [`StorageError::Corrupted`] if the file does not pass. It refuses a
+    /// file that was not shut down cleanly, as it does without the check.
+    ///
+    /// Beside a writer in another process (see [`Self::set_concurrency_mode`]), a read-only open
+    /// verifies only the checksums of the tables in the latest commit. It does not check the
+    /// commits that the writer makes afterwards.
+    ///
+    /// The check reads the whole file, so it slows the open of a large database.
     ///
     /// Defaults to `false`.
     pub fn set_check_integrity_on_open(&mut self, enabled: bool) -> &mut Self {
@@ -2454,6 +2518,9 @@ impl Builder {
     /// Only an `ExclusiveWriter` writer is refused: in the other modes, a reader opened in the
     /// writer's mode shares the file with it and picks up its commits. See
     /// [`Self::set_concurrency_mode`].
+    ///
+    /// The file is trusted unless [`Self::set_check_integrity_on_open`] is set. See
+    /// [`ReadOnlyDatabase::open`].
     #[cfg(feature = "std")]
     pub fn open_read_only(
         &self,
@@ -2477,6 +2544,7 @@ impl Builder {
             None,
             self.cache_size,
             self.concurrency_mode,
+            self.check_integrity_on_open,
         )
     }
 

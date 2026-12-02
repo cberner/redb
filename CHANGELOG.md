@@ -1,6 +1,9 @@
 # redb - Changelog
 
 ## 5.0.1 - 2026-XX-XX
+* Change `Builder::set_check_integrity_on_open()` to apply to read-only opens as well. They verify
+  the file without writing to it, and fail with `StorageError::Corrupted` if it is damaged. A
+  read-only open with this setting enabled now reads the whole file.
 * Fix `compact()` leaving free space in the file, which further calls did not return, when the
   file holds values larger than a page along with smaller ones
 * Split B-tree pages when values grow through `get_mut()` or `entry().and_modify()`, avoiding
