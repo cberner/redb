@@ -10,6 +10,7 @@ import math
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -799,6 +800,45 @@ def test_with_block_keeps_its_exception(tmp_db_path: Path) -> None:
             txn = db.begin_write()
     txn.abort()
     redb.Database.open(path).close()
+
+
+def test_close_waits_for_other_threads(tmp_db_path: Path) -> None:
+    # Transactions beginning and maintenance running on other threads delay the close rather than
+    # refuse it, which left the database open and replaced the exception leaving a with block
+    path = str(tmp_db_path)
+    redb.Database.create(path).close()
+    for trial in range(30):
+        db = redb.Database.open(path)
+        stop = threading.Event()
+
+        def until_closed(use: Callable[[], object]) -> None:
+            while not stop.is_set():
+                try:
+                    use()
+                except redb.TransactionInProgress:
+                    pass  # maintenance, refused while a transaction is alive or beginning
+                except redb.DatabaseClosed:
+                    return
+
+        threads = [
+            threading.Thread(target=until_closed, args=(use,))
+            for use in (lambda: db.begin_read().close(), db.check_integrity)
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            time.sleep(0.001)
+            if trial % 2:
+                db.close()
+            else:
+                with pytest.raises(ValueError):
+                    with db:
+                        raise ValueError
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        redb.Database.open(path).close()
 
 
 @pytest.mark.skipif(not Path("/proc/locks").exists(), reason="reads Linux's /proc/locks")
