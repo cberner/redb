@@ -174,7 +174,8 @@ pub trait Value: Debug {
     /// type name of `Option<Self>`, so it is not equivalent to `Option` of the type without one.
     const NICHE: Option<&'static [u8]> = None;
 
-    /// Width of a fixed type, or None for variable width
+    /// Width of a fixed type, or None for variable width. When `Some`, every encoding returned by
+    /// `as_bytes()` must be exactly this long: writing one of any other length panics
     fn fixed_width() -> Option<usize>;
 
     /// Deserializes data

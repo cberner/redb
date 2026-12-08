@@ -1919,6 +1919,188 @@ fn insert_reserve() {
     );
 }
 
+// A key or value that is not its type's fixed width panics before anything is written, rather than
+// being written over its neighbors
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn wrong_fixed_width_panics_before_writing() {
+    use redb::{Entry, MutInPlaceValue, ReadableMultimapTable};
+
+    // Claims a fixed width of 8, but encodes as the given bytes, whatever their length
+    #[derive(Debug)]
+    struct WrongWidth;
+
+    impl Value for WrongWidth {
+        type SelfType<'a> = &'a [u8];
+        type AsBytes<'a> = &'a [u8];
+
+        fn fixed_width() -> Option<usize> {
+            Some(8)
+        }
+
+        fn from_bytes<'a>(data: &'a [u8]) -> &'a [u8]
+        where
+            Self: 'a,
+        {
+            data
+        }
+
+        fn as_bytes<'a, 'b: 'a>(value: &'a &'b [u8]) -> &'a [u8]
+        where
+            Self: 'b,
+        {
+            value
+        }
+
+        fn type_name() -> TypeName {
+            TypeName::new("WrongWidth")
+        }
+    }
+
+    impl Key for WrongWidth {
+        fn compare(data1: &[u8], data2: &[u8]) -> Ordering {
+            data1.cmp(data2)
+        }
+    }
+
+    impl MutInPlaceValue for WrongWidth {
+        type BaseRefType = [u8];
+
+        fn initialize(_data: &mut [u8]) {}
+
+        fn from_bytes_mut(data: &mut [u8]) -> &mut [u8] {
+            data
+        }
+    }
+
+    fn wrong_width_entries(
+        values: &impl ReadableTable<u64, WrongWidth>,
+        keys: &impl ReadableTable<WrongWidth, u64>,
+        multimap: &impl ReadableMultimapTable<WrongWidth, WrongWidth>,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut entries = vec![];
+        for entry in values.iter().unwrap() {
+            let (key, value) = entry.unwrap();
+            entries.push((key.value().to_le_bytes().to_vec(), value.value().to_vec()));
+        }
+        for entry in keys.iter().unwrap() {
+            let (key, value) = entry.unwrap();
+            entries.push((key.value().to_vec(), value.value().to_le_bytes().to_vec()));
+        }
+        for entry in multimap.iter().unwrap() {
+            let (key, values) = entry.unwrap();
+            for value in values {
+                entries.push((key.value().to_vec(), value.unwrap().value().to_vec()));
+            }
+        }
+        entries
+    }
+
+    const VALUES: TableDefinition<u64, WrongWidth> = TableDefinition::new("values");
+    const KEYS: TableDefinition<WrongWidth, u64> = TableDefinition::new("keys");
+    const MULTIMAP: MultimapTableDefinition<WrongWidth, WrongWidth> =
+        MultimapTableDefinition::new("multimap");
+    type Write = fn(&WriteTransaction);
+    const LONG: &[u8] = &[9; 12];
+    const SHORT: &[u8] = &[9; 4];
+    let writes: [Write; 11] = [
+        |txn| drop(txn.open_table(VALUES).unwrap().insert(2, LONG)),
+        |txn| drop(txn.open_table(VALUES).unwrap().insert(4, SHORT)),
+        |txn| drop(txn.open_table(VALUES).unwrap().insert_reserve(2, 12)),
+        |txn| {
+            let mut table = txn.open_table(VALUES).unwrap();
+            drop(table.get_mut(2).unwrap().unwrap().insert(LONG));
+        },
+        |txn| {
+            let mut table = txn.open_table(VALUES).unwrap();
+            let Entry::Occupied(mut entry) = table.entry(2).unwrap() else {
+                unreachable!();
+            };
+            drop(entry.insert(LONG));
+        },
+        |txn| {
+            let mut table = txn.open_table(VALUES).unwrap();
+            drop(table.entry(4).unwrap().or_insert(LONG));
+        },
+        |txn| {
+            let mut table = txn.open_table(VALUES).unwrap();
+            let mut cursor = table.lower_bound_mut(Bound::Included(4)).unwrap();
+            drop(cursor.insert_before(4, LONG));
+        },
+        |txn| drop(txn.open_table(KEYS).unwrap().insert(LONG, 2)),
+        |txn| {
+            let mut table = txn.open_table(KEYS).unwrap();
+            let mut cursor = table.lower_bound_mut(Bound::<&[u8]>::Unbounded).unwrap();
+            drop(cursor.insert_after(SHORT, 2));
+        },
+        |txn| {
+            drop(
+                txn.open_multimap_table(MULTIMAP)
+                    .unwrap()
+                    .insert(LONG, [2u8; 8].as_slice()),
+            )
+        },
+        |txn| {
+            drop(
+                txn.open_multimap_table(MULTIMAP)
+                    .unwrap()
+                    .insert([2u8; 8].as_slice(), LONG),
+            )
+        },
+    ];
+
+    for write in writes {
+        // In a transaction of its own, and in the one that wrote the neighbors, whose leaf is
+        // modified in place
+        for own_transaction in [true, false] {
+            let mut db = Database::builder()
+                .create_with_backend(InMemoryBackend::new())
+                .unwrap();
+            let mut txn = db.begin_write().unwrap();
+            {
+                let mut values = txn.open_table(VALUES).unwrap();
+                let mut keys = txn.open_table(KEYS).unwrap();
+                let mut multimap = txn.open_multimap_table(MULTIMAP).unwrap();
+                for k in 1..=3u8 {
+                    let bytes = [k; 8];
+                    values.insert(u64::from(k), bytes.as_slice()).unwrap();
+                    keys.insert(bytes.as_slice(), u64::from(k)).unwrap();
+                    multimap.insert(bytes.as_slice(), bytes.as_slice()).unwrap();
+                }
+            }
+            if own_transaction {
+                txn.commit().unwrap();
+                txn = db.begin_write().unwrap();
+            }
+            let before = wrong_width_entries(
+                &txn.open_table(VALUES).unwrap(),
+                &txn.open_table(KEYS).unwrap(),
+                &txn.open_multimap_table(MULTIMAP).unwrap(),
+            );
+            assert_eq!(before.len(), 9);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&txn)));
+            assert!(result.is_err());
+            // A multimap insert that panics poisons its transaction, in case it got further
+            let committed = match txn.commit() {
+                Ok(()) => true,
+                Err(CommitError::TransactionPoisoned) => false,
+                Err(err) => panic!("{err}"),
+            };
+
+            if committed || own_transaction {
+                let read_txn = db.begin_read().unwrap();
+                let after = wrong_width_entries(
+                    &read_txn.open_table(VALUES).unwrap(),
+                    &read_txn.open_table(KEYS).unwrap(),
+                    &read_txn.open_multimap_table(MULTIMAP).unwrap(),
+                );
+                assert_eq!(after, before);
+            }
+            assert!(db.check_integrity().unwrap());
+        }
+    }
+}
+
 #[test]
 fn get_mut() {
     let tmpfile = create_tempfile();
