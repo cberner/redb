@@ -6,12 +6,12 @@ use crate::sync::Mutex;
 use crate::table::{OwnedAccessGuard, PanicGuard, ReadableTableMetadata, TableStats};
 use crate::tree_store::{
     AllPageNumbersBtreeIter, BRANCH, Btree, BtreeCursorRange, BtreeHeader, BtreeMut, DEFERRED,
-    DynamicCollection, DynamicCollectionType, LEAF, LeafAccessor, MAX_PAIR_LENGTH,
-    MAX_VALUE_LENGTH, Page, PageAllocator, PageHint, PageNumber, PageResolver, PageTracker,
-    RawBtree, RawLeafBuilder, ScopedBorrow, multimap_btree_stats,
+    DynamicCollection, DynamicCollectionType, LEAF, LeafAccessor, Page, PageAllocator, PageHint,
+    PageNumber, PageResolver, PageTracker, RawBtree, RawLeafBuilder, ScopedBorrow,
+    check_entry_lengths, multimap_btree_stats,
 };
 use crate::types::{Key, Value};
-use crate::{AccessGuard, MultimapTableHandle, Result, StorageError, WriteTransaction};
+use crate::{AccessGuard, MultimapTableHandle, Result, WriteTransaction};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -593,16 +593,8 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
     ) -> Result<bool> {
         let value_bytes = V::as_bytes(value.borrow());
         let value_bytes_ref = value_bytes.as_ref();
-        if value_bytes_ref.len() > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_bytes_ref.len()));
-        }
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        if key_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key_len));
-        }
-        if value_bytes_ref.len() + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_bytes_ref.len() + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_bytes_ref.len())?;
         let get_result = self.tree.get(key.borrow())?;
         let existed = if get_result.is_some() {
             #[allow(clippy::unnecessary_unwrap)]

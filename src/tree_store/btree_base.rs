@@ -18,6 +18,35 @@ use core::ops::Range;
 pub(crate) const LEAF: u8 = 1;
 pub(crate) const BRANCH: u8 = 2;
 
+/// Checks the lengths of an entry before it is written: an error if it is too large to store, and
+/// a panic if the key or value is not its type's fixed width
+pub(crate) fn check_entry_lengths<K: Value, V: Value>(key_len: usize, value_len: usize) -> Result {
+    check_fixed_width::<K>(key_len);
+    check_fixed_width::<V>(value_len);
+    if value_len > MAX_VALUE_LENGTH {
+        return Err(StorageError::ValueTooLarge(value_len));
+    }
+    if key_len > MAX_VALUE_LENGTH {
+        return Err(StorageError::ValueTooLarge(key_len));
+    }
+    if value_len + key_len > MAX_PAIR_LENGTH {
+        return Err(StorageError::ValueTooLarge(value_len + key_len));
+    }
+    Ok(())
+}
+
+// Leaves locate fixed width keys and values by the width alone, so an encoding of any other
+// length would be written over the entries next to it
+fn check_fixed_width<T: Value>(len: usize) {
+    if let Some(width) = T::fixed_width() {
+        assert!(
+            len == width,
+            "{} encoded as {len} bytes, but its fixed_width() is {width}",
+            T::type_name().name()
+        );
+    }
+}
+
 // The page type byte as read from disk. Traversals that may run on pages whose checksum has not
 // been verified decode it with this, so a corrupt byte is reported rather than hit as unreachable.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -379,9 +408,10 @@ impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
         let value_bytes = V::as_bytes(value.borrow());
         let value_bytes = value_bytes.as_ref();
 
-        // Enforce the same size limits as the other write paths (Table::insert, the entry() API).
-        // Without this, replacing a value via get_mut()/and_modify() could bypass the limit.
+        // Enforce the same limits as the other write paths (Table::insert, the entry() API).
+        // Without this, replacing a value via get_mut()/and_modify() could bypass them.
         let value_len = value_bytes.len();
+        check_fixed_width::<V>(value_len);
         if value_len > MAX_VALUE_LENGTH {
             return Err(StorageError::ValueTooLarge(value_len));
         }
@@ -1383,6 +1413,9 @@ impl<'b> LeafMutator<'b> {
 
     // Replace the value at index `i` with `value`, leaving the key unchanged.
     pub(super) fn replace(&mut self, i: usize, value: &[u8]) {
+        if let Some(value_width) = self.fixed_value_size {
+            assert_eq!(value_width, value.len());
+        }
         let accessor = LeafAccessor::new(self.page, self.fixed_key_size, self.fixed_value_size);
         let num_pairs = accessor.num_pairs();
         let last_value_end = accessor.value_end(num_pairs - 1).unwrap();
@@ -1418,6 +1451,12 @@ impl<'b> LeafMutator<'b> {
 
     // Insert the given key, value pair at index i and shift all following pairs to the right
     pub(super) fn insert(&mut self, i: usize, key: &[u8], value: &[u8]) {
+        if let Some(key_width) = self.fixed_key_size {
+            assert_eq!(key_width, key.len());
+        }
+        if let Some(value_width) = self.fixed_value_size {
+            assert_eq!(value_width, value.len());
+        }
         let accessor = LeafAccessor::new(self.page, self.fixed_key_size, self.fixed_value_size);
         let required_delta = {
             let mut delta = key.len() + value.len();

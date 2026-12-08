@@ -4,8 +4,8 @@ use crate::sealed::Sealed;
 use crate::sync::Mutex;
 use crate::tree_store::{
     AccessGuardMutInPlace, Btree, BtreeCursor, BtreeCursorMut, BtreeCursorRange, BtreeExtractIf,
-    BtreeHeader, BtreeMut, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PageAllocator, PageHint, PageNumber,
-    PageResolver, PageTracker, RawBtree, ScopedBorrow,
+    BtreeHeader, BtreeMut, MAX_VALUE_LENGTH, PageAllocator, PageHint, PageNumber, PageResolver,
+    PageTracker, RawBtree, ScopedBorrow, check_entry_lengths,
 };
 use crate::types::{Key, MutInPlaceValue, Value};
 use crate::{AccessGuard, AccessGuardMut, CursorError, StorageError, WriteTransaction};
@@ -251,16 +251,8 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         value: impl Borrow<V::SelfType<'v>>,
     ) -> Result<Option<AccessGuard<'_, V>>> {
         let value_len = V::as_bytes(value.borrow()).as_ref().len();
-        if value_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len));
-        }
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        if key_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key_len));
-        }
-        if value_len + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_len)?;
         self.tree.insert(key.borrow(), value.borrow())
     }
 
@@ -388,21 +380,17 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> Table<'_, K, V> {
     /// If key is already present it is replaced
     ///
     /// The returned reference will have length equal to `value_length`
+    ///
+    /// # Panics
+    ///
+    /// Panics if `V` has a fixed width and `value_length` is not equal to it
     pub fn insert_reserve<'a>(
         &mut self,
         key: impl Borrow<K::SelfType<'a>>,
         value_length: usize,
     ) -> Result<AccessGuardMutInPlace<'_, V>> {
-        if value_length > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_length));
-        }
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        if key_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key_len));
-        }
-        if value_length + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_length + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_length)?;
         self.tree.insert_reserve(key.borrow(), value_length)
     }
 }
@@ -1194,13 +1182,8 @@ impl<'a, 'k, K: Key + 'static, V: Value + 'static> OccupiedEntry<'a, 'k, K, V> {
         value: impl Borrow<V::SelfType<'v>>,
     ) -> Result<AccessGuard<'_, V>> {
         let value_len = V::as_bytes(value.borrow()).as_ref().len();
-        if value_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len));
-        }
         let key_len = K::as_bytes(&self.key).as_ref().len();
-        if value_len + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_len)?;
         self.tree.insert(&self.key, value.borrow())?.ok_or_else(|| {
             StorageError::Corrupted(
                 "entry for key disappeared while OccupiedEntry was live".to_string(),
@@ -1249,13 +1232,8 @@ impl<'a, 'k, K: Key + 'static, V: Value + 'static> VacantEntry<'a, 'k, K, V> {
     /// Inserts `value` with the entry's key and returns a mutable accessor to it.
     pub fn insert<'v>(self, value: impl Borrow<V::SelfType<'v>>) -> Result<AccessGuardMut<'a, V>> {
         let value_len = V::as_bytes(value.borrow()).as_ref().len();
-        if value_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len));
-        }
         let key_len = K::as_bytes(&self.key).as_ref().len();
-        if value_len + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_len)?;
         self.tree.insert(&self.key, value.borrow())?;
         self.tree.get_mut(&self.key)?.ok_or_else(|| {
             StorageError::Corrupted(
@@ -1537,7 +1515,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> CursorMut<'a, K, V> {
         self.check_usable()?;
         let key_bytes = K::as_bytes(key.borrow());
         let value_bytes = V::as_bytes(value.borrow());
-        Self::check_lengths(key_bytes.as_ref(), value_bytes.as_ref())?;
+        check_entry_lengths::<K, V>(key_bytes.as_ref().len(), value_bytes.as_ref().len())?;
         match self
             .inner
             .insert_before(key_bytes.as_ref(), value_bytes.as_ref())
@@ -1574,7 +1552,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> CursorMut<'a, K, V> {
         self.check_usable()?;
         let key_bytes = K::as_bytes(key.borrow());
         let value_bytes = V::as_bytes(value.borrow());
-        Self::check_lengths(key_bytes.as_ref(), value_bytes.as_ref())?;
+        check_entry_lengths::<K, V>(key_bytes.as_ref().len(), value_bytes.as_ref().len())?;
         match self
             .inner
             .insert_after(key_bytes.as_ref(), value_bytes.as_ref())
@@ -1643,19 +1621,6 @@ impl<'a, K: Key + 'static, V: Value + 'static> CursorMut<'a, K, V> {
                 Err(err)
             }
         }
-    }
-
-    fn check_lengths(key: &[u8], value: &[u8]) -> Result {
-        if value.len() > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value.len()));
-        }
-        if key.len() > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key.len()));
-        }
-        if value.len() + key.len() > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value.len() + key.len()));
-        }
-        Ok(())
     }
 
     /// Closes the cursor, applying any of its inserts that have not yet

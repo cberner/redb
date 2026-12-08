@@ -9,9 +9,9 @@ use crate::transaction_tracker::{
 };
 use crate::tree_store::{
     AllocationPolicy, Btree, BtreeHeader, BtreeMut, DatabaseLayout, HeaderGuard,
-    InternalTableDefinition, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageAllocator, PageHint,
-    PageListMut, PageNumber, PageNumberHashMap, PageResolver, PageTracker, SerializedSavepoint,
-    ShrinkPolicy, TableTree, TableTreeMut, TableType, TransactionalMemory,
+    InternalTableDefinition, Page, PageAllocator, PageHint, PageListMut, PageNumber,
+    PageNumberHashMap, PageResolver, PageTracker, SerializedSavepoint, ShrinkPolicy, TableTree,
+    TableTreeMut, TableType, TransactionalMemory, check_entry_lengths,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -468,16 +468,8 @@ impl<'s, K: Key + 'static, V: Value + 'static> SystemTable<'s, K, V> {
         value: impl Borrow<V::SelfType<'v>>,
     ) -> Result<Option<AccessGuard<'_, V>>> {
         let value_len = V::as_bytes(value.borrow()).as_ref().len();
-        if value_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len));
-        }
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        if key_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key_len));
-        }
-        if value_len + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_len + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_len)?;
         self.tree.insert(key.borrow(), value.borrow())
     }
 
@@ -498,16 +490,8 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> SystemTable<'_, K, V> {
         key: impl Borrow<K::SelfType<'a>>,
         value_length: usize,
     ) -> Result<AccessGuardMutInPlace<'_, V>> {
-        if value_length > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_length));
-        }
         let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        if key_len > MAX_VALUE_LENGTH {
-            return Err(StorageError::ValueTooLarge(key_len));
-        }
-        if value_length + key_len > MAX_PAIR_LENGTH {
-            return Err(StorageError::ValueTooLarge(value_length + key_len));
-        }
+        check_entry_lengths::<K, V>(key_len, value_length)?;
         self.tree.insert_reserve(key.borrow(), value_length)
     }
 }
