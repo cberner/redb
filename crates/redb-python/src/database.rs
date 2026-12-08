@@ -69,7 +69,8 @@ fn closed() -> PyErr {
 }
 
 /// Without waiting for the lock: `compact()` and `check_integrity()` hold it until they have the
-/// GIL back, which the caller holds. Neither closes the database
+/// GIL back, which the caller holds. Neither closes the database, and a close holds it only to
+/// take the database
 fn is_open<T>(lock: &RwLock<Option<T>>) -> bool {
     match lock.try_read() {
         Ok(db) => db.is_some(),
@@ -78,9 +79,8 @@ fn is_open<T>(lock: &RwLock<Option<T>>) -> bool {
     }
 }
 
-/// The lock alone, for maintenance or for closing. Refused rather than waited for while a
-/// transaction is beginning on another thread: that thread may be waiting for the caller's own
-/// write transaction to end, which the caller cannot do from here
+/// The lock alone, for maintenance. Refused rather than waited for while a transaction is
+/// beginning on another thread, as maintenance is refused once it has begun
 fn exclusive<T>(lock: &RwLock<T>) -> PyResult<RwLockWriteGuard<'_, T>> {
     lock.try_write().map_err(|err| match err {
         TryLockError::WouldBlock => {
@@ -90,15 +90,18 @@ fn exclusive<T>(lock: &RwLock<T>) -> PyResult<RwLockWriteGuard<'_, T>> {
     })
 }
 
-/// Closes the database in `lock` with `close`, if it is still open, without the GIL. The outer
-/// error is the bindings refusing, which leaves the database open; the inner one is redb's
-fn close<T: Send>(
+/// Closes the database in `lock` with `close`, if it is still open. Waits for the lock without the
+/// GIL: transactions beginning on other threads hold it without waiting for anything, and
+/// maintenance releases it once it has the GIL back
+fn close<T: Send + Sync>(
     py: Python<'_>,
     lock: &RwLock<Option<T>>,
     close: impl FnOnce(T) -> Result<(), ::redb::DatabaseError> + Send,
-) -> PyResult<Result<(), ::redb::DatabaseError>> {
-    let db = exclusive(lock)?.take();
-    Ok(py.detach(|| db.map_or(Ok(()), close)))
+) -> Result<(), ::redb::DatabaseError> {
+    py.detach(|| {
+        let db = lock.write().unwrap().take();
+        db.map_or(Ok(()), close)
+    })
 }
 
 /// Begins a read transaction of the database in `lock`
@@ -186,14 +189,15 @@ impl PyDatabase {
         Ok(PyReadTransaction::new(slf.into_any(), txn))
     }
 
-    /// Closes the database. From then on it raises `DatabaseClosed`, and the read transactions,
-    /// tables and ranges opened from it can no longer read the file, so their reads raise it too.
-    /// What they have already loaded, such as the only page of a small table, may still be
-    /// returned. A write transaction still open keeps the file open until it ends, and the close
-    /// raises `TransactionInProgress`, closing the database all the same. Closing a closed
-    /// database does nothing
+    /// Closes the database, once transactions beginning and `compact()` or `check_integrity()`
+    /// running on other threads are done. From then on it raises `DatabaseClosed`, and the read
+    /// transactions, tables and ranges opened from it can no longer read the file, so their reads
+    /// raise it too. What they have already loaded, such as the only page of a small table, may
+    /// still be returned. A write transaction still open keeps the file open until it ends, and
+    /// the close raises `TransactionInProgress`, closing the database all the same. Closing a
+    /// closed database does nothing
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        close(py, self.inner.get()?, ::redb::Database::close)?.pyerr()
+        close(py, self.inner.get()?, ::redb::Database::close).pyerr()
     }
 
     /// `DatabaseClosed` once closed
@@ -214,7 +218,7 @@ impl PyDatabase {
         _exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        match close(py, self.inner.get()?, ::redb::Database::close)? {
+        match close(py, self.inner.get()?, ::redb::Database::close) {
             Err(::redb::DatabaseError::TransactionInProgress) if exc_type.is_some() => {}
             result => result.pyerr()?,
         }
@@ -280,7 +284,7 @@ impl PyReadOnlyDatabase {
 
     /// Closes the database, as `Database.close` does
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        close(py, self.inner.get()?, ::redb::ReadOnlyDatabase::close)?.pyerr()
+        close(py, self.inner.get()?, ::redb::ReadOnlyDatabase::close).pyerr()
     }
 
     /// `DatabaseClosed` once closed
