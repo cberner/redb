@@ -88,6 +88,18 @@ impl TableTree {
         })
     }
 
+    pub(crate) async fn new_async(
+        master_root: Option<BtreeHeader>,
+        page_hint: PageHint,
+        guard: Arc<TransactionGuard>,
+        mem: PageResolver,
+    ) -> Result<Self> {
+        Ok(Self {
+            tree: Btree::new_async(master_root, page_hint, guard, mem.clone()).await?,
+            mem,
+        })
+    }
+
     pub(crate) fn transaction_guard(&self) -> &Arc<TransactionGuard> {
         self.tree.transaction_guard()
     }
@@ -195,6 +207,21 @@ impl TableTree {
                 None
             },
         )
+    }
+
+    pub(crate) async fn get_table_async<K: Key, V: Value>(
+        &self,
+        name: &str,
+        table_type: TableType,
+    ) -> Result<Option<InternalTableDefinition>, TableError> {
+        if let Some(guard) = self.tree.get_async(name.as_bytes()).await? {
+            let definition = guard.value();
+            definition.check_match_untyped(table_type, name)?;
+            definition.check_match::<K, V>(table_type, name)?;
+            Ok(Some(definition))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn visit_all_pages<F>(&self, mut visitor: F) -> Result

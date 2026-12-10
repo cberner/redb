@@ -2680,6 +2680,47 @@ impl ReadTransaction {
         })
     }
 
+    pub(crate) async fn new_async(
+        mem: Arc<TransactionalMemory>,
+        guard: TransactionGuard,
+        root_page: Option<BtreeHeader>,
+    ) -> Result<Self, TransactionError> {
+        let guard = Arc::new(guard);
+        let resolver = PageResolver::new(mem.clone());
+        Ok(Self {
+            mem,
+            tree: TableTree::new_async(root_page, PageHint::Clean, guard, resolver)
+                .await
+                .map_err(TransactionError::Storage)?,
+        })
+    }
+
+    /// Like [`Self::open_table`], but the pages it reads that are not cached are read through the
+    /// backend's [`StorageBackend::async_reader`](crate::StorageBackend::async_reader)
+    pub async fn open_table_async<K: Key + 'static, V: Value + 'static>(
+        &self,
+        definition: TableDefinition<'_, K, V>,
+    ) -> Result<ReadOnlyTable<K, V>, TableError> {
+        let name = definition.name();
+        let header = self
+            .tree
+            .get_table_async::<K, V>(name, TableType::Normal)
+            .await?
+            .ok_or_else(|| TableError::TableDoesNotExist(name.to_string()))?;
+
+        match header {
+            InternalTableDefinition::Normal { table_root, .. } => Ok(ReadOnlyTable::new_async(
+                name.to_string(),
+                table_root,
+                PageHint::Clean,
+                self.tree.transaction_guard().clone(),
+                PageResolver::new(self.mem.clone()),
+            )
+            .await?),
+            InternalTableDefinition::Multimap { .. } => unreachable!(),
+        }
+    }
+
     /// Open the given table
     pub fn open_table<K: Key + 'static, V: Value + 'static>(
         &self,

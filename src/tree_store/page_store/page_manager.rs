@@ -104,15 +104,109 @@ pub(crate) enum AllocationPolicy {
 #[derive(Clone)]
 pub(crate) struct PageResolver {
     mem: Arc<TransactionalMemory>,
+    // Set on the resolver of an async operation. See deferred()
+    deferred: Option<Arc<DeferredReads>>,
+}
+
+// The async operations run the synchronous B-tree code, with page reads deferred: a page that is
+// not cached fails the operation instead of being read, and run_deferred() reads it
+// asynchronously and runs the operation again. An operation that fails this way must leave its
+// state as it was before the read that failed, or such that retrying it continues correctly.
+#[derive(Default)]
+pub(crate) struct DeferredReads {
+    // The pages read for the operation so far. Holding them keeps the reads from being repeated,
+    // whether or not the cache retains them
+    fetched: Mutex<Vec<PageImpl>>,
+    missing: Mutex<Option<PageNumber>>,
 }
 
 impl PageResolver {
     pub(crate) fn new(mem: Arc<TransactionalMemory>) -> Self {
-        Self { mem }
+        Self {
+            mem,
+            deferred: None,
+        }
     }
 
     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
-        self.mem.get_page(page_number, hint)
+        match &self.deferred {
+            None => self.mem.get_page(page_number, hint),
+            Some(deferred) => self.get_page_deferred(deferred, page_number, hint),
+        }
+    }
+
+    fn get_page_deferred(
+        &self,
+        deferred: &DeferredReads,
+        page_number: PageNumber,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        if let Some(page) = deferred
+            .fetched
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|page| page.get_page_number() == page_number)
+        {
+            return Ok(page.clone());
+        }
+        if let Some(page) = self.mem.get_page_if_cached(page_number, hint)? {
+            return Ok(page);
+        }
+        let previous = deferred.missing.lock().unwrap().replace(page_number);
+        debug_assert!(previous.is_none(), "a deferred read was not propagated");
+        // Stands in for the deferred read: run_deferred() checks `missing` before the result
+        Err(StorageError::PreviousIo)
+    }
+
+    pub(crate) async fn get_page_async(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.mem.get_page_async(page_number, hint).await
+    }
+
+    // A resolver for one async operation, to run with run_deferred()
+    pub(crate) fn deferred(&self) -> Self {
+        Self {
+            mem: self.mem.clone(),
+            deferred: Some(Arc::new(DeferredReads::default())),
+        }
+    }
+
+    // Whether the last operation on this deferred resolver ended in a deferred read. The
+    // operation can then clear the error the read latched, before run_deferred() awaits the read:
+    // its future may be dropped there, and the operation's state must be usable afterwards
+    pub(crate) fn deferred_read_pending(&self) -> bool {
+        self.deferred
+            .as_ref()
+            .is_some_and(|deferred| deferred.missing.lock().unwrap().is_some())
+    }
+
+    // Runs `attempt` on this deferred resolver until it completes without a deferred read, reading
+    // each deferred page asynchronously in between
+    pub(crate) async fn run_deferred<T>(&self, mut attempt: impl FnMut() -> T) -> Result<T> {
+        let deferred = self
+            .deferred
+            .as_ref()
+            .expect("run_deferred() requires a deferred resolver");
+        loop {
+            let result = attempt();
+            let missing = deferred.missing.lock().unwrap().take();
+            let Some(page_number) = missing else {
+                // The operation holds whatever it kept of the fetched pages
+                deferred.fetched.lock().unwrap().clear();
+                return Ok(result);
+            };
+            match self.mem.get_uncached_page_async(page_number).await {
+                Ok(page) => deferred.fetched.lock().unwrap().push(page),
+                Err(err) => {
+                    deferred.fetched.lock().unwrap().clear();
+                    return Err(err);
+                }
+            }
+        }
     }
 
     pub(crate) fn count_allocated_pages(&self) -> Result<u64> {
@@ -1959,6 +2053,45 @@ impl TransactionalMemory {
     }
 
     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
+        let (offset, len) = self.page_location(page_number)?;
+        let mem = self.storage.read(offset, len, hint)?;
+        Ok(self.page_impl(page_number, mem))
+    }
+
+    // Like get_page(), but only returns the page if it is cached
+    pub(crate) fn get_page_if_cached(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+    ) -> Result<Option<PageImpl>> {
+        let (offset, len) = self.page_location(page_number)?;
+        let mem = self.storage.read_cached(offset, len, hint)?;
+        Ok(mem.map(|mem| self.page_impl(page_number, mem)))
+    }
+
+    // Like get_page(), but a page that is not cached is read through the backend's async reader
+    pub(crate) async fn get_page_async(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        if let Some(page) = self.get_page_if_cached(page_number, hint)? {
+            return Ok(page);
+        }
+        self.get_uncached_page_async(page_number).await
+    }
+
+    // Reads a page that get_page_if_cached() missed
+    pub(crate) async fn get_uncached_page_async(
+        &self,
+        page_number: PageNumber,
+    ) -> Result<PageImpl> {
+        let (offset, len) = self.page_location(page_number)?;
+        let mem = self.storage.read_uncached_async(offset, len).await?;
+        Ok(self.page_impl(page_number, mem))
+    }
+
+    fn page_location(&self, page_number: PageNumber) -> Result<(u64, usize)> {
         Self::check_page_order(page_number)?;
         let range = page_number.address_range(
             self.page_size.into(),
@@ -1967,8 +2100,10 @@ impl TransactionalMemory {
             self.page_size,
         );
         let len: usize = (range.end - range.start).try_into().unwrap();
-        let mem = self.storage.read(range.start, len, hint)?;
+        Ok((range.start, len))
+    }
 
+    fn page_impl(&self, page_number: PageNumber, mem: Arc<[u8]>) -> PageImpl {
         // We must not retrieve an immutable reference to a page which already has a mutable ref to it
         #[cfg(debug_assertions)]
         {
@@ -1983,12 +2118,12 @@ impl TransactionalMemory {
             drop(dirty_pages);
         }
 
-        Ok(PageImpl {
+        PageImpl {
             mem,
             page_number,
             #[cfg(debug_assertions)]
             open_pages: self.read_page_ref_counts.clone(),
-        })
+        }
     }
 
     // NOTE: the caller must ensure that the read cache has been invalidated or stale reads my occur

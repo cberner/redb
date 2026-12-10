@@ -249,6 +249,46 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
     }
 }
 
+// For a range created with a deferred resolver: see PageResolver::deferred()
+impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
+    pub(crate) async fn next_async(&mut self) -> Option<Result<EntryGuard<K, V>>> {
+        self.next_from_async(Side::Front).await
+    }
+
+    pub(crate) async fn next_back_async(&mut self) -> Option<Result<EntryGuard<K, V>>> {
+        self.next_from_async(Side::Back).await
+    }
+
+    // A step that ends in a deferred read leaves the cursors where they were, or, after a seek or
+    // a leaf change it did complete, at an equivalent position, so retrying it is correct once
+    // the error it latched is cleared
+    async fn next_from_async(&mut self, side: Side) -> Option<Result<EntryGuard<K, V>>> {
+        let manager = self.manager.clone();
+        let result = manager
+            .run_deferred(|| {
+                let result = self.next_from(side);
+                if manager.deferred_read_pending() {
+                    self.clear_deferred_error();
+                }
+                result
+            })
+            .await;
+        result.unwrap_or_else(|err| {
+            self.errored = true;
+            Some(Err(err))
+        })
+    }
+
+    fn clear_deferred_error(&mut self) {
+        self.errored = false;
+        for slot in [&mut self.front, &mut self.back] {
+            if let Some(cursor) = slot.active_mut() {
+                cursor.clear_deferred_error();
+            }
+        }
+    }
+}
+
 impl<K: Key + 'static, V: Value + 'static> Iterator for BtreeCursorRange<K, V> {
     type Item = Result<EntryGuard<K, V>>;
 

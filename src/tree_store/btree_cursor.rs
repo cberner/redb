@@ -188,15 +188,25 @@ where
         if let Some((child_index, child_page)) =
             path[index].adjacent_child(direction, K::fixed_width())
         {
-            path[index].child_index = child_index;
-            path.truncate(index + 1);
-            let page = get_page(child_page)?;
             let edge = if direction.is_next() {
                 Position::Start
             } else {
                 Position::End
             };
-            return descend_to_position::<K, V, F>(page, edge, path, get_page).map(Some);
+            // `path` is only updated once every page has been read, so a failed read leaves the
+            // position where it was. The async reads rely on this to retry the step
+            let page = get_page(child_page)?;
+            let mut descent = vec![];
+            let leaf = descend_to_position::<K, V, F>(page, edge, &mut descent, get_page)?;
+            if index + 1 + descent.len() > MAX_BTREE_DEPTH {
+                return Err(StorageError::Corrupted(
+                    "Btree exceeded maximum depth".to_string(),
+                ));
+            }
+            path[index].child_index = child_index;
+            path.truncate(index + 1);
+            path.append(&mut descent);
+            return Ok(Some(leaf));
         }
     }
 
@@ -630,6 +640,11 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
             .as_ref()
             .expect("cursor must be positioned")
             .position
+    }
+
+    // Clears the error latched by a read that run_deferred() then made
+    pub(super) fn clear_deferred_error(&mut self) {
+        self.errored = false;
     }
 
     pub(super) fn compare_position(&self, other: &Self) -> Ordering {

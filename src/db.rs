@@ -19,6 +19,8 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Display, Formatter};
+use core::future::Future;
+use core::pin::Pin;
 
 use alloc::sync::Arc;
 use core::marker::PhantomData;
@@ -176,6 +178,53 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     ) -> core::result::Result<bool, BackendError> {
         Err(BackendError::Unsupported)
     }
+
+    /// Returns this backend's asynchronous reader, if it has one.
+    ///
+    /// The `_async` read methods, such as [`ReadOnlyTable::get_async`], read the pages that are
+    /// not cached through it. Without one they fall back to [`Self::read`], which blocks the
+    /// calling task. Defaults to `None`.
+    fn async_reader(&self) -> Option<&dyn AsyncStorageBackend> {
+        None
+    }
+}
+
+/// The future returned by [`AsyncStorageBackend::read`]
+pub type AsyncReadFuture<'a> =
+    Pin<Box<dyn Future<Output = core::result::Result<Vec<u8>, BackendError>> + Send + 'a>>;
+
+/// Asynchronous reads of a [`StorageBackend`]'s storage, returned by
+/// [`StorageBackend::async_reader`].
+///
+/// It reads the same storage as its backend. Reads are positional and take `&self`, so that any
+/// number may be in flight at once, from different tasks.
+///
+/// A read whose future is dropped before it completes may still complete later, and may still
+/// be in progress when [`StorageBackend::close`] is called. redb discards the data of a read that
+/// completes once the database has begun closing.
+///
+/// # Example
+///
+/// A backend over a Tokio file, assuming a positional `read_exact_at(&self, ...)`, which Tokio
+/// does not yet provide: <https://github.com/tokio-rs/tokio/issues/1529>
+///
+/// ```ignore
+/// impl AsyncStorageBackend for TokioFileBackend {
+///     fn read(&self, offset: u64, len: usize) -> AsyncReadFuture<'_> {
+///         Box::pin(async move {
+///             let mut buffer = vec![0; len];
+///             self.async_file.read_exact_at(&mut buffer, offset).await?;
+///             Ok(buffer)
+///         })
+///     }
+/// }
+/// ```
+pub trait AsyncStorageBackend: Send + Sync {
+    /// Reads `len` bytes starting at `offset`.
+    ///
+    /// If `offset` + `len` exceeds the length of the storage an appropriate `Error` must be
+    /// returned.
+    fn read(&self, offset: u64, len: usize) -> AsyncReadFuture<'_>;
 }
 
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
@@ -686,6 +735,17 @@ impl ReadableDatabase for ReadOnlyDatabase {
 }
 
 impl ReadOnlyDatabase {
+    /// Like [`ReadableDatabase::begin_read`], but the pages it reads that are not cached are read
+    /// through the backend's [`StorageBackend::async_reader`].
+    ///
+    /// In a multi-process [`ConcurrencyMode`], finding the latest commit still reads the file's
+    /// header synchronously.
+    pub async fn begin_read_async(&self) -> Result<ReadTransaction, TransactionError> {
+        let (guard, root) =
+            TransactionGuard::allocate_read(self.transaction_tracker.clone(), &self.mem)?;
+        ReadTransaction::new_async(self.mem.clone(), guard, root).await
+    }
+
     /// Opens an existing redb database.
     ///
     /// The open trusts the file: if it was corrupted outside redb, the open and the reads after
@@ -866,6 +926,17 @@ impl ReadableDatabase for Database {
 }
 
 impl Database {
+    /// Like [`ReadableDatabase::begin_read`], but the pages it reads that are not cached are read
+    /// through the backend's [`StorageBackend::async_reader`].
+    ///
+    /// In a multi-process [`ConcurrencyMode`], finding the latest commit still reads the file's
+    /// header synchronously.
+    pub async fn begin_read_async(&self) -> Result<ReadTransaction, TransactionError> {
+        let (guard, root) =
+            TransactionGuard::allocate_read(self.transaction_tracker.clone(), &self.mem)?;
+        ReadTransaction::new_async(self.mem.clone(), guard, root).await
+    }
+
     /// Opens the specified file as a redb database.
     /// * if the file does not exist, or is an empty file, a new database will be initialized in it
     /// * if the file is a valid redb database, it will be opened

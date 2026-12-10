@@ -4,8 +4,8 @@ use crate::sealed::Sealed;
 use crate::sync::Mutex;
 use crate::tree_store::{
     AccessGuardMutInPlace, Btree, BtreeCursor, BtreeCursorMut, BtreeCursorRange, BtreeExtractIf,
-    BtreeHeader, BtreeMut, MAX_VALUE_LENGTH, PageAllocator, PageHint, PageNumber, PageResolver,
-    PageTracker, RawBtree, ScopedBorrow, check_entry_lengths,
+    BtreeHeader, BtreeMut, EntryGuard, MAX_VALUE_LENGTH, PageAllocator, PageHint, PageNumber,
+    PageResolver, PageTracker, RawBtree, ScopedBorrow, check_entry_lengths,
 };
 use crate::types::{Key, MutInPlaceValue, Value};
 use crate::{AccessGuard, AccessGuardMut, CursorError, StorageError, WriteTransaction};
@@ -708,6 +708,55 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
         })
     }
 
+    pub(crate) async fn new_async(
+        name: String,
+        root_page: Option<BtreeHeader>,
+        hint: PageHint,
+        guard: Arc<TransactionGuard>,
+        mem: PageResolver,
+    ) -> Result<ReadOnlyTable<K, V>> {
+        Ok(ReadOnlyTable {
+            name,
+            tree: Btree::new_async(root_page, hint, guard.clone(), mem).await?,
+            transaction_guard: guard,
+        })
+    }
+
+    /// Like [`ReadableTable::get()`], but the pages it reads that are not cached are read through
+    /// the backend's [`StorageBackend::async_reader`](crate::StorageBackend::async_reader)
+    pub async fn get_async<'a>(
+        &self,
+        key: impl Borrow<K::SelfType<'a>>,
+    ) -> Result<Option<AccessGuard<'_, V>>> {
+        let query = K::as_bytes(key.borrow()).as_ref().to_vec();
+        self.tree.get_async(&query).await
+    }
+
+    /// Like [`ReadableTable::first()`], but reads asynchronously, as [`Self::get_async()`] does
+    pub async fn first_async(&self) -> Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>> {
+        self.tree.first_async().await
+    }
+
+    /// Like [`ReadableTable::last()`], but reads asynchronously, as [`Self::get_async()`] does
+    pub async fn last_async(&self) -> Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>> {
+        self.tree.last_async().await
+    }
+
+    /// Like [`ReadableTable::range()`], but the returned range reads asynchronously, as
+    /// [`Self::get_async()`] does
+    pub fn range_async(&self, range: impl KeyRange<K>) -> Result<AsyncRange<'_, K, V>> {
+        let (lower, upper) = range.key_bounds();
+        self.tree
+            .range_bounds_async(lower, upper)
+            .map(|x| AsyncRange::new(x, self.transaction_guard.clone()))
+    }
+
+    /// Like [`ReadableTable::iter()`], but the returned range reads asynchronously, as
+    /// [`Self::get_async()`] does
+    pub fn iter_async(&self) -> Result<AsyncRange<'_, K, V>> {
+        self.range_async(..)
+    }
+
     /// This method is like [`ReadableTable::get()`], but the returned [`OwnedAccessGuard`] is
     /// reference counted and keeps the transaction alive until it is dropped.
     pub fn get_owned<'a>(
@@ -969,6 +1018,50 @@ impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Range<'_, K, 
             })
         })
     }
+}
+
+/// A range of a [`ReadOnlyTable`] that reads asynchronously
+///
+/// Returned by [`ReadOnlyTable::range_async`] and [`ReadOnlyTable::iter_async`]. Iterate it with
+/// [`Self::next`] and [`Self::next_back`]. A call whose future is dropped before it completes
+/// leaves the range where it was.
+pub struct AsyncRange<'a, K: Key + 'static, V: Value + 'static> {
+    inner: BtreeCursorRange<K, V>,
+    _transaction_guard: Arc<TransactionGuard>,
+    _lifetime: ScopedBorrow<'a>,
+}
+
+impl<'a, K: Key + 'static, V: Value + 'static> AsyncRange<'a, K, V> {
+    fn new(inner: BtreeCursorRange<K, V>, guard: Arc<TransactionGuard>) -> Self {
+        Self {
+            inner,
+            _transaction_guard: guard,
+            _lifetime: ScopedBorrow::default(),
+        }
+    }
+
+    /// Returns the next entry, like [`Iterator::next`]
+    #[allow(clippy::should_implement_trait)]
+    pub async fn next(&mut self) -> Option<Result<(AccessGuard<'a, K>, AccessGuard<'a, V>)>> {
+        self.inner.next_async().await.map(|x| x.map(entry_guards))
+    }
+
+    /// Returns the next entry from the back, like [`DoubleEndedIterator::next_back`]
+    pub async fn next_back(&mut self) -> Option<Result<(AccessGuard<'a, K>, AccessGuard<'a, V>)>> {
+        self.inner
+            .next_back_async()
+            .await
+            .map(|x| x.map(entry_guards))
+    }
+}
+
+fn entry_guards<'a, K: Key + 'static, V: Value + 'static>(
+    entry: EntryGuard<K, V>,
+) -> (AccessGuard<'a, K>, AccessGuard<'a, V>) {
+    let (page, key_range, value_range) = entry.into_raw();
+    let key = AccessGuard::with_page(page.clone(), key_range);
+    let value = AccessGuard::with_page(page, value_range);
+    (key, value)
 }
 
 /// An [`AccessGuard`] which also keeps the transaction alive

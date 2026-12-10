@@ -1049,7 +1049,31 @@ impl<K: Key, V: Value> Btree<K, V> {
         } else {
             None
         };
-        Ok(Self {
+        Ok(Self::with_root_page(root, cached_root, hint, guard, mem))
+    }
+
+    pub(crate) async fn new_async(
+        root: Option<BtreeHeader>,
+        hint: PageHint,
+        guard: Arc<TransactionGuard>,
+        mem: PageResolver,
+    ) -> Result<Self> {
+        let cached_root = if let Some(header) = root {
+            Some(mem.get_page_async(header.root, hint).await?)
+        } else {
+            None
+        };
+        Ok(Self::with_root_page(root, cached_root, hint, guard, mem))
+    }
+
+    fn with_root_page(
+        root: Option<BtreeHeader>,
+        cached_root: Option<PageImpl>,
+        hint: PageHint,
+        guard: Arc<TransactionGuard>,
+        mem: PageResolver,
+    ) -> Self {
+        Self {
             mem,
             transaction_guard: guard,
             cached_root,
@@ -1057,7 +1081,7 @@ impl<K: Key, V: Value> Btree<K, V> {
             hint,
             _key_type: PhantomData,
             _value_type: PhantomData,
-        })
+        }
     }
 
     pub(crate) fn transaction_guard(&self) -> &Arc<TransactionGuard> {
@@ -1104,15 +1128,35 @@ impl<K: Key, V: Value> Btree<K, V> {
     }
 
     pub(crate) fn get(&self, key: &K::SelfType<'_>) -> Result<Option<AccessGuard<'static, V>>> {
+        self.get_from(&self.mem, K::as_bytes(key).as_ref())
+    }
+
+    // Takes the key's bytes: a future holding a `K::SelfType` reference is not `Send` for every
+    // lifetime, when `K` is a reference type
+    pub(crate) async fn get_async(&self, query: &[u8]) -> Result<Option<AccessGuard<'static, V>>> {
+        let mem = self.mem.deferred();
+        mem.run_deferred(|| self.get_from(&mem, query)).await?
+    }
+
+    fn get_from(
+        &self,
+        mem: &PageResolver,
+        query: &[u8],
+    ) -> Result<Option<AccessGuard<'static, V>>> {
         if let Some(ref root_page) = self.cached_root {
-            self.get_helper(root_page, K::as_bytes(key).as_ref())
+            self.get_helper(mem, root_page, query)
         } else {
             Ok(None)
         }
     }
 
     // Returns the value for the queried key, if present
-    fn get_helper(&self, page: &PageImpl, query: &[u8]) -> Result<Option<AccessGuard<'static, V>>> {
+    fn get_helper(
+        &self,
+        mem: &PageResolver,
+        page: &PageImpl,
+        query: &[u8],
+    ) -> Result<Option<AccessGuard<'static, V>>> {
         let mut descended: Option<PageImpl> = None;
         for _ in 0..MAX_BTREE_DEPTH {
             let page = descended.as_ref().unwrap_or(page);
@@ -1131,7 +1175,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                 }
                 _ => unreachable!(),
             };
-            descended = Some(self.mem.get_page(child_page, self.hint)?);
+            descended = Some(mem.get_page(child_page, self.hint)?);
         }
         Err(StorageError::Corrupted(
             "Btree exceeded maximum depth".to_string(),
@@ -1141,8 +1185,22 @@ impl<K: Key, V: Value> Btree<K, V> {
     pub(crate) fn first(
         &self,
     ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
+        self.first_from(&self.mem)
+    }
+
+    pub(crate) async fn first_async(
+        &self,
+    ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
+        let mem = self.mem.deferred();
+        mem.run_deferred(|| self.first_from(&mem)).await?
+    }
+
+    fn first_from(
+        &self,
+        mem: &PageResolver,
+    ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
         if let Some(ref root) = self.cached_root {
-            self.first_helper(root.clone(), 0)
+            self.first_helper(mem, root.clone(), 0)
         } else {
             Ok(None)
         }
@@ -1153,6 +1211,7 @@ impl<K: Key, V: Value> Btree<K, V> {
     // codegen. Bounded by depth instead.
     fn first_helper(
         &self,
+        mem: &PageResolver,
         page: PageImpl,
         depth: usize,
     ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
@@ -1173,7 +1232,7 @@ impl<K: Key, V: Value> Btree<K, V> {
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, K::fixed_width());
                 let child_page = accessor.child_page(0).unwrap();
-                self.first_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
+                self.first_helper(mem, mem.get_page(child_page, self.hint)?, depth + 1)
             }
             _ => unreachable!(),
         }
@@ -1182,8 +1241,22 @@ impl<K: Key, V: Value> Btree<K, V> {
     pub(crate) fn last(
         &self,
     ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
+        self.last_from(&self.mem)
+    }
+
+    pub(crate) async fn last_async(
+        &self,
+    ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
+        let mem = self.mem.deferred();
+        mem.run_deferred(|| self.last_from(&mem)).await?
+    }
+
+    fn last_from(
+        &self,
+        mem: &PageResolver,
+    ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
         if let Some(ref root) = self.cached_root {
-            self.last_helper(root.clone(), 0)
+            self.last_helper(mem, root.clone(), 0)
         } else {
             Ok(None)
         }
@@ -1192,6 +1265,7 @@ impl<K: Key, V: Value> Btree<K, V> {
     // Recursive for the same reason as first_helper()
     fn last_helper(
         &self,
+        mem: &PageResolver,
         page: PageImpl,
         depth: usize,
     ) -> Result<Option<(AccessGuard<'static, K>, AccessGuard<'static, V>)>> {
@@ -1213,7 +1287,7 @@ impl<K: Key, V: Value> Btree<K, V> {
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, K::fixed_width());
                 let child_page = accessor.child_page(accessor.count_children() - 1).unwrap();
-                self.last_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
+                self.last_helper(mem, mem.get_page(child_page, self.hint)?, depth + 1)
             }
             _ => unreachable!(),
         }
@@ -1241,6 +1315,21 @@ impl<K: Key, V: Value> Btree<K, V> {
             upper_bound,
             self.root.map(|x| x.root),
             self.mem.clone(),
+            self.hint,
+        )
+    }
+
+    // A range to iterate with its async methods
+    pub(crate) fn range_bounds_async(
+        &self,
+        lower_bound: Bound<Vec<u8>>,
+        upper_bound: Bound<Vec<u8>>,
+    ) -> Result<BtreeCursorRange<K, V>> {
+        BtreeCursorRange::from_bounds(
+            lower_bound,
+            upper_bound,
+            self.root.map(|x| x.root),
+            self.mem.deferred(),
             self.hint,
         )
     }

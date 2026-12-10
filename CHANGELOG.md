@@ -4,6 +4,10 @@
 * Fix writes of a key or value whose encoding is not as long as its type's `fixed_width()`, and
   `insert_reserve()` calls with any other length, which could silently overwrite neighboring
   entries. They now panic before anything is written.
+* Add an async read interface: `begin_read_async()`, `ReadTransaction::open_table_async()`, and
+  `ReadOnlyTable::{get_async, first_async, last_async, range_async, iter_async}`. Pages that are not
+  cached are read through the new `StorageBackend::async_reader()`, which a backend implements by
+  returning an `AsyncStorageBackend`.
 
 ## 5.0.1 - 2026-12-02
 * Change `Builder::set_check_integrity_on_open()` to apply to read-only opens (i.e. `open_read_only()`

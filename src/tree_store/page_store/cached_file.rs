@@ -4,11 +4,12 @@ use crate::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use crate::transaction_tracker::TransactionId;
 use crate::tree_store::page_store::base::PageHint;
 use crate::tree_store::page_store::lru_cache::LRUCache;
-use crate::{CacheStats, Result, StorageError};
+use crate::{BackendError, CacheStats, Result, StorageError};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::future::Future;
 use core::ops::{Deref, DerefMut, Index, IndexMut, RangeBounds};
 use core::slice::SliceIndex;
 #[cfg(feature = "cache_metrics")]
@@ -325,6 +326,35 @@ impl CheckedBackend {
             self.io_failed.store(true, Ordering::Release);
         }
         result.map_err(StorageError::from)
+    }
+
+    // None if the backend has no async reader.
+    //
+    // close() cannot wait for an async read, which may outlive its future, so the read is checked
+    // once it completes instead: data read after close() began may be from after the backend
+    // released its locks, and is discarded.
+    fn read_async(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Option<impl Future<Output = Result<Arc<[u8]>>> + '_> {
+        let reader = self.file.async_reader()?;
+        Some(async move {
+            self.check_failure()?;
+            let result = reader.read(offset, len).await;
+            self.check_failure()?;
+            match result {
+                Ok(buffer) if buffer.len() == len => Ok(Arc::from(buffer)),
+                Ok(_) => {
+                    self.io_failed.store(true, Ordering::Release);
+                    Err(BackendError::invalid_input("Async read returned the wrong length").into())
+                }
+                Err(err) => {
+                    self.io_failed.store(true, Ordering::Release);
+                    Err(err.into())
+                }
+            }
+        })
     }
 
     // Like write(), but a failure does not permanently fail the backend. For a write that only an
@@ -777,6 +807,23 @@ impl PagedCachedFile {
     // Read with caching. Caller must not read overlapping ranges without first calling invalidate_cache().
     // Doing so will not cause UB, but is a logic error.
     pub(super) fn read(&self, offset: u64, len: usize, hint: PageHint) -> Result<Arc<[u8]>> {
+        if let Some(cached) = self.read_cached(offset, len, hint)? {
+            return Ok(cached);
+        }
+        let buffer = self.read_direct_into_arc(offset, len)?;
+        Ok(self.insert_read_page(offset, buffer, true))
+    }
+
+    // Like read(), but only returns the page if it is cached. A miss on a clean page may be
+    // followed by read_uncached_async() at any later point in the reader's life: a page the reader
+    // can see is not rewritten while it is live, so once it is missing from the write buffer, the
+    // file has it.
+    pub(super) fn read_cached(
+        &self,
+        offset: u64,
+        len: usize,
+        hint: PageHint,
+    ) -> Result<Option<Arc<[u8]>>> {
         debug_assert_eq!(0, offset % self.page_size);
         // Before the hit counter: see cache_stats()
         #[cfg(feature = "cache_metrics")]
@@ -789,7 +836,7 @@ impl PagedCachedFile {
                 #[cfg(feature = "cache_metrics")]
                 self.reads_hits.fetch_add(1, Ordering::Release);
                 debug_assert_eq!(cached.len(), len);
-                return Ok(cached.clone());
+                return Ok(Some(cached.clone()));
             }
         }
 
@@ -800,7 +847,7 @@ impl PagedCachedFile {
                 #[cfg(feature = "cache_metrics")]
                 self.reads_hits.fetch_add(1, Ordering::Release);
                 debug_assert_eq!(cached.len(), len);
-                return Ok(cached.clone());
+                return Ok(Some(cached.clone()));
             }
         }
 
@@ -834,11 +881,29 @@ impl PagedCachedFile {
                 } else {
                     self.read_cache_bytes.fetch_sub(len, Ordering::AcqRel);
                 }
-                return Ok(result);
+                return Ok(Some(result));
             }
         }
 
-        let buffer = self.read_direct_into_arc(offset, len)?;
+        Ok(None)
+    }
+
+    // Reads a page that read_cached() missed through the backend's async reader, and caches it.
+    // Without an async reader it falls back to a blocking read.
+    pub(super) async fn read_uncached_async(&self, offset: u64, len: usize) -> Result<Arc<[u8]>> {
+        let buffer = match self.file.read_async(offset, len) {
+            Some(read) => read.await?,
+            None => self.read_direct_into_arc(offset, len)?,
+        };
+        // No writeback: it would block the task on a write
+        Ok(self.insert_read_page(offset, buffer, false))
+    }
+
+    // Caches a page read from the file, evicting to stay within the budget. With `writeback`,
+    // it may write committed pages out of the write buffer to make room.
+    fn insert_read_page(&self, offset: u64, buffer: Arc<[u8]>, writeback: bool) -> Arc<[u8]> {
+        let len = buffer.len();
+        let cache_slot: usize = (offset % Self::lock_stripes()).try_into().unwrap();
 
         // Pages a non-durable commit left in the write buffer would otherwise hold up to half the
         // cache until the next durable commit. They can always be written out, so reclaim their
@@ -848,7 +913,7 @@ impl PagedCachedFile {
         // Reclaiming is best effort: on a write error the page stays buffered, the eviction below
         // makes room instead, and the error is neither propagated nor latched, so a read is not
         // failed -- nor every operation after it -- by a writeback nothing depends on.
-        if self.committed_pages_buffered.load(Ordering::Acquire) {
+        if writeback && self.committed_pages_buffered.load(Ordering::Acquire) {
             let read_bytes = self.read_cache_bytes.load(Ordering::Acquire);
             let write_bytes = self.write_buffer_bytes.load(Ordering::Acquire);
             if read_bytes + len + write_bytes > self.max_cache_size {
@@ -861,7 +926,7 @@ impl PagedCachedFile {
         // Read just before the file was closed: caching it now would undo close()'s clearing
         if self.file.closed.load(Ordering::Acquire) {
             self.read_cache_bytes.fetch_sub(len, Ordering::AcqRel);
-            return Ok(buffer);
+            return buffer;
         }
         let cache_size = if let Some(replaced) = write_lock.insert(offset, buffer.clone()) {
             // A race could cause us to replace an existing buffer
@@ -895,7 +960,7 @@ impl PagedCachedFile {
             self.read_cache_bytes.fetch_sub(removed, Ordering::AcqRel);
         }
 
-        Ok(buffer)
+        buffer
     }
 
     // Discard pending writes to the given range

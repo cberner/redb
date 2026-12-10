@@ -1,5 +1,6 @@
 use crate::BackendError;
 use crate::StorageBackend;
+use crate::db::{AsyncReadFuture, AsyncStorageBackend};
 use crate::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -68,6 +69,10 @@ impl StorageBackend for ReadOnlyBackend {
 
     fn close(&self) -> Result<(), BackendError> {
         self.inner.close()
+    }
+
+    fn async_reader(&self) -> Option<&dyn AsyncStorageBackend> {
+        self.inner.async_reader()
     }
 }
 
@@ -144,6 +149,19 @@ impl StorageBackend for InMemoryBackend {
             .ok_or_else(Self::out_of_range)?;
         target.copy_from_slice(data);
         Ok(())
+    }
+
+    fn async_reader(&self) -> Option<&dyn AsyncStorageBackend> {
+        Some(self)
+    }
+}
+
+// A memory read does not block, so it completes in its first poll
+impl AsyncStorageBackend for InMemoryBackend {
+    fn read(&self, offset: u64, len: usize) -> AsyncReadFuture<'_> {
+        let mut buffer = alloc::vec![0; len];
+        let result = StorageBackend::read(self, offset, &mut buffer).map(|()| buffer);
+        Box::pin(core::future::ready(result))
     }
 }
 

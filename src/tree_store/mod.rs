@@ -19,7 +19,7 @@ pub(crate) use btree_base::{
 };
 pub(crate) use btree_cursor::{BtreeCursor, BtreeCursorMut};
 pub(crate) use btree_cursor_range::BtreeCursorRange;
-pub(crate) use btree_iters::{AllPageNumbersBtreeIter, encode_bounds};
+pub(crate) use btree_iters::{AllPageNumbersBtreeIter, EntryGuard, encode_bounds};
 #[cfg(test)]
 pub(crate) use btree_pack::{TreeShape, check_tree};
 pub(crate) use extract_if::BtreeExtractIf;
