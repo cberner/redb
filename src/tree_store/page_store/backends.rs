@@ -54,6 +54,11 @@ impl StorageBackend for ReadOnlyBackend {
         self.inner.read(offset, out)
     }
 
+    #[cfg(all(target_os = "linux", feature = "std"))]
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.inner.raw_fd()
+    }
+
     fn set_len(&self, _len: u64) -> Result<(), BackendError> {
         unreachable!()
     }

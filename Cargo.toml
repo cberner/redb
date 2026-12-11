@@ -44,6 +44,7 @@ authors = ["Christopher Berner <me@cberner.com>"]
 [dependencies]
 log = { version = "0.4.17", optional = true }
 uuid = { version= "1.17.0", optional = true }
+tokio = { version = "1.38", optional = true, default-features = false, features = ["rt"] }
 
 [target.'cfg(target_os = "wasi")'.dependencies]
 libc = "0.2.174"
@@ -51,6 +52,10 @@ libc = "0.2.174"
 # Byte-range file locks for the multi-process locking protocol; std exposes only whole-file locks
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 libc = "0.2.174"
+
+# Reads for the async API
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7", optional = true }
 
 # Common test/bench dependencies
 [dev-dependencies]
@@ -61,6 +66,12 @@ redb2_6 = { version = "=2.6.0", package = "redb" }
 uuid = { version= "1.17.0", features = ["v4"] }
 redb-derive = { path = "./crates/redb-derive" }
 
+[target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
+tokio = { version = "1.38", features = ["rt", "rt-multi-thread", "macros"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2.174"
+
 [features]
 default = ["std"]
 # Enables linking against the Rust standard library. Turning it off builds redb as a no_std crate;
@@ -70,6 +81,8 @@ std = []
 logging = ["dep:log"]
 # Enable cache hit metrics
 cache_metrics = []
+# Enables the async read API, which performs I/O on tokio's blocking thread pool
+tokio = ["std", "dep:tokio", "dep:io-uring"]
 
 [profile.bench]
 debug = true

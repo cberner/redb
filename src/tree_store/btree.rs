@@ -8,6 +8,7 @@ use crate::tree_store::btree_base::{
 use crate::tree_store::btree_cursor::{BtreeCursor, BtreeCursorMut, CursorMut, Position};
 use crate::tree_store::btree_iters::{bounds_are_empty, encode_bounds};
 use crate::tree_store::btree_mutator::MutateHelper;
+use crate::tree_store::page_store::io::{InlineIo, PageIo, run_sync};
 use crate::tree_store::page_store::{Page, PageImpl, PageMut};
 use crate::tree_store::{
     AccessGuardMutInPlace, AllPageNumbersBtreeIter, BtreeCursorRange, BtreeExtractIf,
@@ -1044,8 +1045,17 @@ impl<K: Key, V: Value> Btree<K, V> {
         guard: Arc<TransactionGuard>,
         mem: PageResolver,
     ) -> Result<Self> {
+        run_sync(Self::new_with::<InlineIo>(root, hint, guard, mem))
+    }
+
+    pub(crate) async fn new_with<IO: PageIo>(
+        root: Option<BtreeHeader>,
+        hint: PageHint,
+        guard: Arc<TransactionGuard>,
+        mem: PageResolver,
+    ) -> Result<Self> {
         let cached_root = if let Some(header) = root {
-            Some(mem.get_page(header.root, hint)?)
+            Some(mem.get_page_with::<IO>(header.root, hint).await?)
         } else {
             None
         };
@@ -1104,15 +1114,17 @@ impl<K: Key, V: Value> Btree<K, V> {
     }
 
     pub(crate) fn get(&self, key: &K::SelfType<'_>) -> Result<Option<AccessGuard<'static, V>>> {
-        if let Some(ref root_page) = self.cached_root {
-            self.get_helper(root_page, K::as_bytes(key).as_ref())
-        } else {
-            Ok(None)
-        }
+        run_sync(self.get_with::<InlineIo>(K::as_bytes(key).as_ref()))
     }
 
     // Returns the value for the queried key, if present
-    fn get_helper(&self, page: &PageImpl, query: &[u8]) -> Result<Option<AccessGuard<'static, V>>> {
+    pub(crate) async fn get_with<IO: PageIo>(
+        &self,
+        query: &[u8],
+    ) -> Result<Option<AccessGuard<'static, V>>> {
+        let Some(ref page) = self.cached_root else {
+            return Ok(None);
+        };
         let mut descended: Option<PageImpl> = None;
         for _ in 0..MAX_BTREE_DEPTH {
             let page = descended.as_ref().unwrap_or(page);
@@ -1131,7 +1143,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                 }
                 _ => unreachable!(),
             };
-            descended = Some(self.mem.get_page(child_page, self.hint)?);
+            descended = Some(self.mem.get_page_with::<IO>(child_page, self.hint).await?);
         }
         Err(StorageError::Corrupted(
             "Btree exceeded maximum depth".to_string(),

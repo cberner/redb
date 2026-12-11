@@ -232,6 +232,12 @@ impl FileBackend {
 }
 
 impl StorageBackend for FileBackend {
+    #[cfg(target_os = "linux")]
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.file.as_raw_fd())
+    }
+
     fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
         self.try_lock((start, end), false)
             .map_err(BackendError::from_lock_io)

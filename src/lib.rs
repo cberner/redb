@@ -63,6 +63,10 @@
 //!
 //! - `std`: enabled by default. Disable it to build redb as a `no_std` crate; see the README for
 //!   what that mode requires and leaves out.
+//! - `tokio`: adds an async read API: [`Database::begin_read_async`],
+//!   [`ReadTransaction::open_table_async`], [`ReadOnlyTable::get_async`] and
+//!   [`Range::next_async`]. It shares its B-tree code with the sync API, and reads pages that
+//!   are not in redb's cache without blocking the executor.
 //!
 //! [lmdb]: https://www.lmdb.tech/doc/
 //! [design]: https://github.com/cberner/redb/blob/master/docs/design.md
@@ -94,6 +98,9 @@ pub use table::{
     VacantEntry,
 };
 pub use transactions::{DatabaseStats, Durability, ReadTransaction, WriteTransaction};
+#[cfg(feature = "tokio")]
+#[doc(hidden)]
+pub use tree_store::AsyncReadStrategy;
 pub use tree_store::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace, Savepoint};
 pub use types::{Key, MutInPlaceValue, TypeName, Value};
 

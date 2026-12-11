@@ -7,12 +7,15 @@ use crate::table::ReadOnlyUntypedTable;
 use crate::transaction_tracker::{
     LocalSavepointId, SavepointId, TransactionId, TransactionTracker,
 };
+#[cfg(feature = "tokio")]
+use crate::tree_store::TokioIo;
 use crate::tree_store::{
     AllocationPolicy, Btree, BtreeHeader, BtreeMut, DatabaseLayout, HeaderGuard,
     InternalTableDefinition, Page, PageAllocator, PageHint, PageListMut, PageNumber,
     PageNumberHashMap, PageResolver, PageTracker, SerializedSavepoint, ShrinkPolicy, TableTree,
     TableTreeMut, TableType, TransactionalMemory, check_entry_lengths,
 };
+use crate::tree_store::{InlineIo, PageIo, run_sync};
 use crate::types::{Key, Value};
 use crate::{
     AccessGuard, AccessGuardMutInPlace, ExtractIf, MultimapTable, MultimapTableDefinition,
@@ -2671,11 +2674,20 @@ impl ReadTransaction {
         guard: TransactionGuard,
         root_page: Option<BtreeHeader>,
     ) -> Result<Self, TransactionError> {
+        run_sync(Self::new_with::<InlineIo>(mem, guard, root_page))
+    }
+
+    pub(crate) async fn new_with<IO: PageIo>(
+        mem: Arc<TransactionalMemory>,
+        guard: TransactionGuard,
+        root_page: Option<BtreeHeader>,
+    ) -> Result<Self, TransactionError> {
         let guard = Arc::new(guard);
         let resolver = PageResolver::new(mem.clone());
         Ok(Self {
             mem,
-            tree: TableTree::new(root_page, PageHint::Clean, guard, resolver)
+            tree: TableTree::new_with::<IO>(root_page, PageHint::Clean, guard, resolver)
+                .await
                 .map_err(TransactionError::Storage)?,
         })
     }
@@ -2685,19 +2697,42 @@ impl ReadTransaction {
         &self,
         definition: TableDefinition<K, V>,
     ) -> Result<ReadOnlyTable<K, V>, TableError> {
+        run_sync(self.open_table_with::<K, V, InlineIo>(definition))
+    }
+
+    /// Open the given table, without blocking the executor while its pages are read
+    ///
+    /// Like [`Self::open_table`], with reads of the file performed on tokio's blocking thread
+    /// pool. Must be called from within a tokio runtime.
+    #[cfg(feature = "tokio")]
+    pub async fn open_table_async<K: Key + 'static, V: Value + 'static>(
+        &self,
+        definition: TableDefinition<'_, K, V>,
+    ) -> Result<ReadOnlyTable<K, V>, TableError> {
+        self.open_table_with::<K, V, TokioIo>(definition).await
+    }
+
+    async fn open_table_with<K: Key + 'static, V: Value + 'static, IO: PageIo>(
+        &self,
+        definition: TableDefinition<'_, K, V>,
+    ) -> Result<ReadOnlyTable<K, V>, TableError> {
         let header = self
             .tree
-            .get_table::<K, V>(definition.name(), TableType::Normal)?
+            .get_table_with::<K, V, IO>(definition.name(), TableType::Normal)
+            .await?
             .ok_or_else(|| TableError::TableDoesNotExist(definition.name().to_string()))?;
 
         match header {
-            InternalTableDefinition::Normal { table_root, .. } => Ok(ReadOnlyTable::new(
-                definition.name().to_string(),
-                table_root,
-                PageHint::Clean,
-                self.tree.transaction_guard().clone(),
-                PageResolver::new(self.mem.clone()),
-            )?),
+            InternalTableDefinition::Normal { table_root, .. } => {
+                Ok(ReadOnlyTable::new_with::<IO>(
+                    definition.name().to_string(),
+                    table_root,
+                    PageHint::Clean,
+                    self.tree.transaction_guard().clone(),
+                    PageResolver::new(self.mem.clone()),
+                )
+                .await?)
+            }
             InternalTableDefinition::Multimap { .. } => unreachable!(),
         }
     }

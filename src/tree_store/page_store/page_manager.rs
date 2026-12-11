@@ -18,6 +18,7 @@ use crate::tree_store::page_store::fast_hash::{PageNumberHashMap, PageNumberHash
 use crate::tree_store::page_store::header::{
     DB_HEADER_SIZE, DatabaseHeader, MAGICNUMBER, TransactionHeader, UnrepairedDatabaseHeader,
 };
+use crate::tree_store::page_store::io::{InlineIo, PageIo, run_sync};
 use crate::tree_store::page_store::layout::DatabaseLayout;
 use crate::tree_store::page_store::region::{Allocators, RegionTracker};
 use crate::tree_store::page_store::{PageImpl, PageMut, ScopedBorrow, hash128_with_seed};
@@ -113,6 +114,14 @@ impl PageResolver {
 
     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
         self.mem.get_page(page_number, hint)
+    }
+
+    pub(crate) async fn get_page_with<IO: PageIo>(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.mem.get_page_with::<IO>(page_number, hint).await
     }
 
     pub(crate) fn count_allocated_pages(&self) -> Result<u64> {
@@ -1328,6 +1337,14 @@ impl TransactionalMemory {
         self.storage.cache_stats()
     }
 
+    #[cfg(feature = "tokio")]
+    pub(crate) fn set_async_read_strategy(
+        &self,
+        strategy: crate::tree_store::page_store::io::AsyncReadStrategy,
+    ) {
+        self.storage.set_async_read_strategy(strategy);
+    }
+
     pub(crate) fn check_io_errors(&self) -> Result {
         self.storage.check_io_errors()
     }
@@ -1959,6 +1976,14 @@ impl TransactionalMemory {
     }
 
     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
+        run_sync(self.get_page_with::<InlineIo>(page_number, hint))
+    }
+
+    pub(crate) async fn get_page_with<IO: PageIo>(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
         Self::check_page_order(page_number)?;
         let range = page_number.address_range(
             self.page_size.into(),
@@ -1967,7 +1992,7 @@ impl TransactionalMemory {
             self.page_size,
         );
         let len: usize = (range.end - range.start).try_into().unwrap();
-        let mem = self.storage.read(range.start, len, hint)?;
+        let mem = self.storage.read_with::<IO>(range.start, len, hint).await?;
 
         // We must not retrieve an immutable reference to a page which already has a mutable ref to it
         #[cfg(debug_assertions)]

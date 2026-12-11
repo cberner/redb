@@ -6,6 +6,7 @@ use crate::tree_store::btree_base::{
 };
 use crate::tree_store::btree_iters::EntryGuard;
 use crate::tree_store::btree_mutator::MutateHelper;
+use crate::tree_store::page_store::io::{InlineIo, PageIo, run_sync};
 use crate::tree_store::page_store::{Page, PageHint, PageImpl, ScopedBorrow};
 use crate::tree_store::{BtreeHeader, PageAllocator, PageNumber, PageResolver, PageTracker};
 use crate::types::{Key, Value};
@@ -16,6 +17,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::future::Future;
 use core::marker::PhantomData;
 use core::ops::Bound;
 use core::ops::Bound::{Excluded, Included, Unbounded};
@@ -89,7 +91,7 @@ impl<'a> Position<'a> {
 }
 
 #[derive(Copy, Clone, PartialEq)]
-enum Direction {
+pub(super) enum Direction {
     Next,
     Previous,
 }
@@ -132,15 +134,52 @@ fn child_to_visit<K: Key>(
     }
 }
 
-fn descend_to_position<K: Key + 'static, V: Value + 'static, F>(
+// Loads the pages a cursor steps onto. The read-only cursor loads them through a PageIo, so that
+// its steps can be driven asynchronously; the mutable cursor loads them synchronously.
+pub(super) trait PageSource {
+    fn get_page(&mut self, page: PageNumber) -> impl Future<Output = Result<PageImpl>> + Send;
+}
+
+pub(super) struct SyncPages<F>(F);
+
+impl<F: FnMut(PageNumber) -> Result<PageImpl>> PageSource for SyncPages<F> {
+    #[inline]
+    fn get_page(&mut self, page: PageNumber) -> impl Future<Output = Result<PageImpl>> + Send {
+        core::future::ready((self.0)(page))
+    }
+}
+
+pub(super) struct ResolvedPages<'a, IO> {
+    manager: &'a PageResolver,
+    hint: PageHint,
+    _io: PhantomData<IO>,
+}
+
+impl<'a, IO: PageIo> ResolvedPages<'a, IO> {
+    pub(super) fn new(manager: &'a PageResolver, hint: PageHint) -> Self {
+        Self {
+            manager,
+            hint,
+            _io: PhantomData,
+        }
+    }
+}
+
+impl<IO: PageIo> PageSource for ResolvedPages<'_, IO> {
+    #[inline]
+    fn get_page(&mut self, page: PageNumber) -> impl Future<Output = Result<PageImpl>> + Send {
+        self.manager.get_page_with::<IO>(page, self.hint)
+    }
+}
+
+// Pushes the branches it descends through onto `path`, which sits `depth` levels below the root
+async fn descend_to_position<K: Key + 'static, V: Value + 'static, S: PageSource>(
     page: PageImpl,
     position: Position<'_>,
     path: &mut Vec<Branch>,
-    get_page: &mut F,
-) -> Result<Leaf>
-where
-    F: FnMut(PageNumber) -> Result<PageImpl>,
-{
+    depth: usize,
+    pages: &mut S,
+) -> Result<Leaf> {
     let mut page = page;
     loop {
         let (child_index, child_page) = match page.memory()[0] {
@@ -166,59 +205,60 @@ where
             }
             _ => unreachable!(),
         };
-        if path.len() >= MAX_BTREE_DEPTH {
+        if depth + path.len() >= MAX_BTREE_DEPTH {
             return Err(StorageError::Corrupted(
                 "Btree exceeded maximum depth".to_string(),
             ));
         }
         path.push(Branch::new(page, child_index));
-        page = get_page(child_page)?;
+        page = pages.get_page(child_page).await?;
     }
 }
 
-fn move_to_adjacent_leaf<K: Key + 'static, V: Value + 'static, F>(
+// Leaves `path` unmodified until the adjacent leaf has been loaded, so that a step which fails or
+// is cancelled can be retried
+async fn move_to_adjacent_leaf<K: Key + 'static, V: Value + 'static, S: PageSource>(
     path: &mut Vec<Branch>,
     direction: Direction,
-    get_page: &mut F,
-) -> Result<Option<Leaf>>
-where
-    F: FnMut(PageNumber) -> Result<PageImpl>,
-{
+    pages: &mut S,
+) -> Result<Option<Leaf>> {
     for index in (0..path.len()).rev() {
         if let Some((child_index, child_page)) =
             path[index].adjacent_child(direction, K::fixed_width())
         {
-            path[index].child_index = child_index;
-            path.truncate(index + 1);
-            let page = get_page(child_page)?;
+            let page = pages.get_page(child_page).await?;
             let edge = if direction.is_next() {
                 Position::Start
             } else {
                 Position::End
             };
-            return descend_to_position::<K, V, F>(page, edge, path, get_page).map(Some);
+            let mut descent = vec![];
+            let leaf =
+                descend_to_position::<K, V, S>(page, edge, &mut descent, index + 1, pages).await?;
+            path[index].child_index = child_index;
+            path.truncate(index + 1);
+            path.append(&mut descent);
+            return Ok(Some(leaf));
         }
     }
 
     Ok(None)
 }
 
-fn prepare_leaf<K: Key + 'static, V: Value + 'static, F>(
+async fn prepare_leaf<K: Key + 'static, V: Value + 'static, S: PageSource>(
     leaf: &mut Option<Leaf>,
     path: &mut Vec<Branch>,
     direction: Direction,
-    get_page: &mut F,
-) -> Result<bool>
-where
-    F: FnMut(PageNumber) -> Result<PageImpl>,
-{
+    pages: &mut S,
+) -> Result<bool> {
     while let Some(current) = leaf.as_ref() {
         if (direction.is_next() && current.position < current.len)
             || (!direction.is_next() && current.position > 0)
         {
             return Ok(true);
         }
-        let Some(next_leaf) = move_to_adjacent_leaf::<K, V, F>(path, direction, get_page)? else {
+        let Some(next_leaf) = move_to_adjacent_leaf::<K, V, S>(path, direction, pages).await?
+        else {
             return Ok(false);
         };
         *leaf = Some(next_leaf);
@@ -509,31 +549,36 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
     }
 
     pub(super) fn seek_to(&mut self, position: Position<'_>) -> Result {
-        // A seek rebuilds the position from the root, so a previous error does not taint it
-        self.errored = false;
+        run_sync(self.seek_to_with::<InlineIo>(position))
+    }
+
+    pub(super) async fn seek_to_with<IO: PageIo>(&mut self, position: Position<'_>) -> Result {
+        // A seek rebuilds the position from the root, so a previous error does not taint it. Until
+        // it completes the cursor counts as errored, in case it is cancelled partway
+        self.errored = true;
         self.path.clear();
-        let result = (|| {
-            let root_page = self.manager.get_page(self.root, self.hint)?;
+        let result = async {
             let Self {
+                root,
                 manager,
                 hint,
                 path,
                 leaf,
                 ..
             } = self;
-            let mut get_page = |page| manager.get_page(page, *hint);
-            *leaf = Some(descend_to_position::<K, V, _>(
-                root_page,
-                position,
-                path,
-                &mut get_page,
-            )?);
+            let mut pages = ResolvedPages::<IO>::new(manager, *hint);
+            let root_page = pages.get_page(*root).await?;
+            *leaf = Some(
+                descend_to_position::<K, V, _>(root_page, position, path, 0, &mut pages).await?,
+            );
             Ok(())
-        })();
-        self.latch_errors(result)
+        }
+        .await;
+        self.errored = result.is_err();
+        result
     }
 
-    fn ensure_has_entry(&mut self, direction: Direction) -> Result<bool> {
+    async fn ensure_has_entry_with<IO: PageIo>(&mut self, direction: Direction) -> Result<bool> {
         self.check_not_errored()?;
         let result = {
             let Self {
@@ -543,13 +588,13 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
                 leaf,
                 ..
             } = self;
-            let mut get_page = |page| manager.get_page(page, *hint);
-            prepare_leaf::<K, V, _>(leaf, path, direction, &mut get_page)
+            let mut pages = ResolvedPages::<IO>::new(manager, *hint);
+            prepare_leaf::<K, V, _>(leaf, path, direction, &mut pages).await
         };
         self.latch_errors(result)
     }
 
-    pub(super) fn normalize_forward_gap(&mut self) -> Result {
+    pub(super) async fn normalize_forward_gap_with<IO: PageIo>(&mut self) -> Result {
         self.check_not_errored()?;
         if self
             .leaf
@@ -566,8 +611,8 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
                 path,
                 ..
             } = self;
-            let mut get_page = |page| manager.get_page(page, *hint);
-            move_to_adjacent_leaf::<K, V, _>(path, Direction::Next, &mut get_page)
+            let mut pages = ResolvedPages::<IO>::new(manager, *hint);
+            move_to_adjacent_leaf::<K, V, _>(path, Direction::Next, &mut pages).await
         };
         if let Some(next_leaf) = self.latch_errors(result)? {
             self.leaf = Some(next_leaf);
@@ -576,7 +621,11 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
     }
 
     pub(super) fn next(&mut self) -> Result<Option<EntryGuard<K, V>>> {
-        if !self.ensure_has_entry(Direction::Next)? {
+        run_sync(self.next_with::<InlineIo>())
+    }
+
+    pub(super) async fn next_with<IO: PageIo>(&mut self) -> Result<Option<EntryGuard<K, V>>> {
+        if !self.ensure_has_entry_with::<IO>(Direction::Next).await? {
             return Ok(None);
         }
 
@@ -587,7 +636,14 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
     }
 
     pub(super) fn prev(&mut self) -> Result<Option<EntryGuard<K, V>>> {
-        if !self.ensure_has_entry(Direction::Previous)? {
+        run_sync(self.prev_with::<InlineIo>())
+    }
+
+    pub(super) async fn prev_with<IO: PageIo>(&mut self) -> Result<Option<EntryGuard<K, V>>> {
+        if !self
+            .ensure_has_entry_with::<IO>(Direction::Previous)
+            .await?
+        {
             return Ok(None);
         }
 
@@ -596,10 +652,44 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
         Ok(Some(entry(leaf, leaf.position)))
     }
 
+    // Whether the next step in `direction` stays within the current leaf, and so needs no I/O
+    pub(super) fn can_step_in_leaf(&self, direction: Direction) -> bool {
+        !self.errored
+            && self.leaf.as_ref().is_some_and(|leaf| {
+                if direction.is_next() {
+                    leaf.position < leaf.len
+                } else {
+                    leaf.position > 0
+                }
+            })
+    }
+
+    // Like next_with() or prev_with(), for a step that can_step_in_leaf()
+    pub(super) fn step_in_leaf(&mut self, direction: Direction) -> EntryGuard<K, V> {
+        debug_assert!(self.can_step_in_leaf(direction));
+        let leaf = self.leaf.as_mut().expect("cursor must be positioned");
+        if direction.is_next() {
+            leaf.position += 1;
+            entry(leaf, leaf.position - 1)
+        } else {
+            leaf.position -= 1;
+            entry(leaf, leaf.position)
+        }
+    }
+
+    // Whether normalize_forward_gap_with() would do anything
+    pub(super) fn needs_forward_normalization(&self) -> bool {
+        self.errored
+            || self
+                .leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.position == leaf.len)
+    }
+
     // The entry after the gap, without moving the gap. The position may still
     // settle onto an adjacent leaf sharing the gap.
     pub(super) fn peek_next(&mut self) -> Result<Option<EntryGuard<K, V>>> {
-        if !self.ensure_has_entry(Direction::Next)? {
+        if !run_sync(self.ensure_has_entry_with::<InlineIo>(Direction::Next))? {
             return Ok(None);
         }
 
@@ -609,7 +699,7 @@ impl<K: Key + 'static, V: Value + 'static> Cursor<K, V> {
 
     // The entry before the gap, without moving the gap.
     pub(super) fn peek_prev(&mut self) -> Result<Option<EntryGuard<K, V>>> {
-        if !self.ensure_has_entry(Direction::Previous)? {
+        if !run_sync(self.ensure_has_entry_with::<InlineIo>(Direction::Previous))? {
             return Ok(None);
         }
 
@@ -790,9 +880,11 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
         };
         let root_page = self.page_allocator.get_page(header.root, PageHint::None)?;
         let page_allocator = self.page_allocator;
-        let mut get_page = |page| page_allocator.get_page(page, PageHint::None);
+        let mut pages = SyncPages(|page| page_allocator.get_page(page, PageHint::None));
         let mut path = vec![];
-        let leaf = descend_to_position::<K, V, _>(root_page, target, &mut path, &mut get_page)?;
+        let leaf = run_sync(descend_to_position::<K, V, _>(
+            root_page, target, &mut path, 0, &mut pages,
+        ))?;
         self.state.position = Some(CursorPosition { path, leaf });
         Ok(())
     }
@@ -895,10 +987,12 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
             return Ok(false);
         };
         let page_allocator = self.page_allocator;
-        let mut get_page = |page| page_allocator.get_page(page, PageHint::None);
-        if let Some(next_leaf) =
-            move_to_adjacent_leaf::<K, V, _>(&mut position.path, direction, &mut get_page)?
-        {
+        let mut pages = SyncPages(|page| page_allocator.get_page(page, PageHint::None));
+        if let Some(next_leaf) = run_sync(move_to_adjacent_leaf::<K, V, _>(
+            &mut position.path,
+            direction,
+            &mut pages,
+        ))? {
             position.leaf = next_leaf;
             Ok(true)
         } else {

@@ -1,6 +1,7 @@
-use crate::tree_store::btree_cursor::{Cursor, Position};
+use crate::tree_store::btree_cursor::{Cursor, Direction, Position};
 use crate::tree_store::btree_iters::{EntryGuard, bounds_are_empty, encode_bounds};
 use crate::tree_store::page_store::PageHint;
+use crate::tree_store::page_store::io::{InlineIo, PageIo, run_sync};
 use crate::tree_store::{PageNumber, PageResolver};
 use crate::types::{Key, Value};
 use crate::{Result, StorageError};
@@ -36,6 +37,11 @@ impl<C> Slot<C> {
     fn is_uninitialized(&self) -> bool {
         matches!(self, Slot::Uninitialized)
     }
+}
+
+enum InLeafStep<T> {
+    Done(Option<T>),
+    NeedsIo,
 }
 
 #[derive(Copy, Clone)]
@@ -111,29 +117,31 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
         self.back = Slot::Exhausted;
     }
 
-    fn initialize_side(&mut self, side: Side) -> Result {
+    // The slot is only filled once the seek completes, so a cancelled seek leaves it uninitialized
+    async fn initialize_side<IO: PageIo>(&mut self, side: Side) -> Result {
         assert!(matches!(self.slot(side), Slot::Uninitialized));
         let root = self.root.expect("range cursor must have a root");
         let mut cursor = Cursor::new(root, self.manager.clone(), self.hint);
-        match side {
+        let position = match side {
             Side::Front => match self.lower_bound.as_ref().map(Vec::as_slice) {
-                Included(key) => cursor.seek_to(Position::Before(key))?,
-                Excluded(key) => cursor.seek_to(Position::After(key))?,
-                Unbounded => cursor.seek_to(Position::Start)?,
+                Included(key) => Position::Before(key),
+                Excluded(key) => Position::After(key),
+                Unbounded => Position::Start,
             },
             Side::Back => match self.upper_bound.as_ref().map(Vec::as_slice) {
-                Included(key) => cursor.seek_to(Position::After(key))?,
-                Excluded(key) => cursor.seek_to(Position::Before(key))?,
-                Unbounded => cursor.seek_to(Position::End)?,
+                Included(key) => Position::After(key),
+                Excluded(key) => Position::Before(key),
+                Unbounded => Position::End,
             },
-        }
+        };
+        cursor.seek_to_with::<IO>(position).await?;
         *self.slot_mut(side) = Slot::Active(cursor);
         Ok(())
     }
 
-    fn prepare(&mut self, side: Side) -> Result<bool> {
+    async fn prepare<IO: PageIo>(&mut self, side: Side) -> Result<bool> {
         if matches!(self.slot(side), Slot::Uninitialized) {
-            self.initialize_side(side)?;
+            self.initialize_side::<IO>(side).await?;
         }
         Ok(self.slot(side).active().is_some())
     }
@@ -165,12 +173,12 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
             .expect("cursor must be active")
     }
 
-    fn cursors_have_remaining(&mut self) -> Result<bool> {
+    async fn cursors_have_remaining<IO: PageIo>(&mut self) -> Result<bool> {
         // The gap after one leaf is the same logical position as the gap before
         // the next leaf. Keep the front cursor canonical so path comparison can
         // detect when alternating iteration has consumed the whole range.
         if let (Slot::Active(front), Slot::Active(_)) = (&mut self.front, &self.back) {
-            front.normalize_forward_gap()?;
+            front.normalize_forward_gap_with::<IO>().await?;
         }
 
         match (&self.front, &self.back) {
@@ -182,10 +190,10 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
         }
     }
 
-    fn advance_cursor(&mut self, side: Side) -> Result<Option<EntryGuard<K, V>>> {
+    async fn advance_cursor<IO: PageIo>(&mut self, side: Side) -> Result<Option<EntryGuard<K, V>>> {
         match side {
-            Side::Front => self.active_cursor_mut(side).next(),
-            Side::Back => self.active_cursor_mut(side).prev(),
+            Side::Front => self.active_cursor_mut(side).next_with::<IO>().await,
+            Side::Back => self.active_cursor_mut(side).prev_with::<IO>().await,
         }
     }
 
@@ -205,24 +213,92 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
         }
     }
 
-    fn next_from(&mut self, side: Side) -> Option<Result<EntryGuard<K, V>>> {
+    #[cfg(feature = "tokio")]
+    pub(crate) async fn next_with<IO: PageIo>(&mut self) -> Option<Result<EntryGuard<K, V>>> {
+        self.step_with::<IO>(Side::Front).await
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) async fn next_back_with<IO: PageIo>(&mut self) -> Option<Result<EntryGuard<K, V>>> {
+        self.step_with::<IO>(Side::Back).await
+    }
+
+    // Boxes the slow path, which is several hundred bytes of nested futures, so that the futures
+    // of the common in-leaf steps stay small
+    #[cfg(feature = "tokio")]
+    async fn step_with<IO: PageIo>(&mut self, side: Side) -> Option<Result<EntryGuard<K, V>>> {
+        if let InLeafStep::Done(result) = self.try_step_in_leaf(side) {
+            return result;
+        }
+        alloc::boxed::Box::pin(self.next_from::<IO>(side)).await
+    }
+
+    fn step(&mut self, side: Side) -> Option<Result<EntryGuard<K, V>>> {
+        if let InLeafStep::Done(result) = self.try_step_in_leaf(side) {
+            return result;
+        }
+        run_sync(self.next_from::<InlineIo>(side))
+    }
+
+    // A step within the current leaf of a positioned cursor needs no I/O, so it is taken without
+    // constructing next_from()'s future: futures are moved by copying, and its nested ones are
+    // several hundred bytes. Returns NeedsIo, having changed nothing, for a step that next_from()
+    // must take. Otherwise its result is the same as next_from()'s.
+    fn try_step_in_leaf(&mut self, side: Side) -> InLeafStep<Result<EntryGuard<K, V>>> {
+        let direction = match side {
+            Side::Front => Direction::Next,
+            Side::Back => Direction::Previous,
+        };
+        if self.errored
+            || !self
+                .slot(side)
+                .active()
+                .is_some_and(|cursor| cursor.can_step_in_leaf(direction))
+        {
+            return InLeafStep::NeedsIo;
+        }
+        match (&self.front, &self.back) {
+            (Slot::Active(front), Slot::Active(back)) => {
+                if front.needs_forward_normalization()
+                    || front.compare_position(back) != Ordering::Less
+                {
+                    return InLeafStep::NeedsIo;
+                }
+            }
+            (Slot::Exhausted, _) | (_, Slot::Exhausted) => return InLeafStep::NeedsIo,
+            (Slot::Uninitialized, _) | (_, Slot::Uninitialized) => {}
+        }
+        let entry = self.active_cursor_mut(side).step_in_leaf(direction);
+        if self.opposite_slot(side).is_uninitialized()
+            && !self.entry_within_open_bound(&entry, side)
+        {
+            self.close();
+            return InLeafStep::Done(None);
+        }
+        InLeafStep::Done(Some(Ok(entry)))
+    }
+
+    async fn next_from<IO: PageIo>(&mut self, side: Side) -> Option<Result<EntryGuard<K, V>>> {
         if self.errored {
             return Some(Err(StorageError::PreviousIo));
         }
-        let result = self.next_from_inner(side);
+        let result = self.next_from_inner::<IO>(side).await;
         if matches!(result, Some(Err(_))) {
             self.errored = true;
         }
         result
     }
 
-    fn next_from_inner(&mut self, side: Side) -> Option<Result<EntryGuard<K, V>>> {
-        match self.prepare(side) {
+    async fn next_from_inner<IO: PageIo>(
+        &mut self,
+        side: Side,
+    ) -> Option<Result<EntryGuard<K, V>>> {
+        match self.prepare::<IO>(side).await {
             Ok(true) => {}
             Ok(false) => return None,
             Err(err) => return Some(Err(err)),
         }
-        match self.cursors_have_remaining() {
+        match self.cursors_have_remaining::<IO>().await {
             Ok(true) => {}
             Ok(false) => {
                 self.close();
@@ -231,7 +307,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
             Err(err) => return Some(Err(err)),
         }
 
-        let entry = match self.advance_cursor(side) {
+        let entry = match self.advance_cursor::<IO>(side).await {
             Ok(Some(entry)) => entry,
             Ok(None) => {
                 self.close();
@@ -253,12 +329,12 @@ impl<K: Key + 'static, V: Value + 'static> Iterator for BtreeCursorRange<K, V> {
     type Item = Result<EntryGuard<K, V>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_from(Side::Front)
+        self.step(Side::Front)
     }
 }
 
 impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for BtreeCursorRange<K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.next_from(Side::Back)
+        self.step(Side::Back)
     }
 }

@@ -1,6 +1,11 @@
 # redb - Changelog
 
 ## 5.0.2 - 2026-XX-XX
+* Add an async read API, behind the `tokio` feature: `Database::begin_read_async()`,
+  `ReadOnlyDatabase::begin_read_async()`, `ReadTransaction::open_table_async()`,
+  `ReadOnlyTable::get_async()`, and `Range::next_async()` / `next_back_async()`. Pages that are
+  not cached are read without blocking the executor: on Linux, on the calling thread if the OS
+  has them cached and through `io_uring` otherwise, and elsewhere on tokio's blocking thread pool.
 * Fix writes of a key or value whose encoding is not as long as its type's `fixed_width()`, and
   `insert_reserve()` calls with any other length, which could silently overwrite neighboring
   entries. They now panic before anything is written.

@@ -7,6 +7,8 @@ use crate::tree_store::{
     PageNumber, PageResolver, SerializedSavepoint, ShrinkPolicy, TableTree, TableType,
     TransactionalMemory, WriterLock,
 };
+#[cfg(feature = "tokio")]
+use crate::tree_store::{AsyncReadStrategy, TokioIo};
 use crate::types::{Key, Value};
 use crate::{
     CompactionError, DatabaseError, ReadOnlyTable, ReadableTable, StorageError, TableError,
@@ -77,6 +79,14 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     ///
     /// If `out.len()` + `offset` exceeds the length of the storage an appropriate `Error` must be returned.
     fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), BackendError>;
+
+    /// A file descriptor from which a read at an offset returns the same bytes as [`Self::read`],
+    /// so that the async API can read the file without blocking. Defaults to `None`.
+    #[doc(hidden)]
+    #[cfg(all(target_os = "linux", feature = "std"))]
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
 
     /// Sets the length of the storage.
     ///
@@ -686,6 +696,25 @@ impl ReadableDatabase for ReadOnlyDatabase {
 }
 
 impl ReadOnlyDatabase {
+    /// Sets how the async API reads pages that are not in redb's cache. Experimental.
+    #[doc(hidden)]
+    #[cfg(feature = "tokio")]
+    pub fn set_async_read_strategy(&self, strategy: AsyncReadStrategy) {
+        self.mem.set_async_read_strategy(strategy);
+    }
+
+    /// Begins a read transaction, without blocking the executor while pages are read
+    ///
+    /// Like [`ReadableDatabase::begin_read`]. Must be called from within a tokio runtime.
+    #[cfg(feature = "tokio")]
+    pub async fn begin_read_async(&self) -> Result<ReadTransaction, TransactionError> {
+        let (guard, root) =
+            TransactionGuard::allocate_read(self.transaction_tracker.clone(), &self.mem)?;
+        #[cfg(feature = "logging")]
+        debug!("Beginning read transaction id={:?}", guard.id());
+        ReadTransaction::new_with::<TokioIo>(self.mem.clone(), guard, root).await
+    }
+
     /// Opens an existing redb database.
     ///
     /// The open trusts the file: if it was corrupted outside redb, the open and the reads after
@@ -866,6 +895,25 @@ impl ReadableDatabase for Database {
 }
 
 impl Database {
+    /// Sets how the async API reads pages that are not in redb's cache. Experimental.
+    #[doc(hidden)]
+    #[cfg(feature = "tokio")]
+    pub fn set_async_read_strategy(&self, strategy: AsyncReadStrategy) {
+        self.mem.set_async_read_strategy(strategy);
+    }
+
+    /// Begins a read transaction, without blocking the executor while pages are read
+    ///
+    /// Like [`ReadableDatabase::begin_read`]. Must be called from within a tokio runtime.
+    #[cfg(feature = "tokio")]
+    pub async fn begin_read_async(&self) -> Result<ReadTransaction, TransactionError> {
+        let (guard, root) =
+            TransactionGuard::allocate_read(self.transaction_tracker.clone(), &self.mem)?;
+        #[cfg(feature = "logging")]
+        debug!("Beginning read transaction id={:?}", guard.id());
+        ReadTransaction::new_with::<TokioIo>(self.get_memory(), guard, root).await
+    }
+
     /// Opens the specified file as a redb database.
     /// * if the file does not exist, or is an empty file, a new database will be initialized in it
     /// * if the file is a valid redb database, it will be opened

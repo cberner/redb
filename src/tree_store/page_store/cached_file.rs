@@ -3,6 +3,9 @@ use crate::error::LockResultExt;
 use crate::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use crate::transaction_tracker::TransactionId;
 use crate::tree_store::page_store::base::PageHint;
+use crate::tree_store::page_store::io::PageIo;
+#[cfg(test)]
+use crate::tree_store::page_store::io::{InlineIo, run_sync};
 use crate::tree_store::page_store::lru_cache::LRUCache;
 use crate::{CacheStats, Result, StorageError};
 use alloc::boxed::Box;
@@ -17,7 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // Allocates an `Arc<[u8]>` in one step. `Arc::<[u8]>::from(vec![0; len])` would
 // allocate the Vec and then allocate a new Arc and memcpy into it.
-fn zero_filled_arc(len: usize) -> Arc<[u8]> {
+pub(crate) fn zero_filled_arc(len: usize) -> Arc<[u8]> {
     // This is documented to do a single allocation: https://doc.rust-lang.org/std/sync/struct.Arc.html#iterators-of-known-length
     core::iter::repeat_n(0u8, len).collect()
 }
@@ -164,7 +167,7 @@ impl Drop for StripeGuard<'_> {
 }
 
 #[derive(Debug)]
-struct CheckedBackend {
+pub(crate) struct CheckedBackend {
     file: Box<dyn StorageBackend>,
     io_failed: AtomicBool,
     closed: AtomicBool,
@@ -172,6 +175,8 @@ struct CheckedBackend {
     // access in progress when the handle closes completes before the backend releases its locks.
     // Once they are released, another handle may rewrite the page being read
     io_gate: RwLock<()>,
+    #[cfg(feature = "tokio")]
+    pub(crate) async_read_strategy: core::sync::atomic::AtomicU8,
 }
 
 // Covers the open paths that fail before there is a Database to drop. Drop cannot report the
@@ -191,6 +196,10 @@ impl CheckedBackend {
             io_failed: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             io_gate: RwLock::new(()),
+            #[cfg(feature = "tokio")]
+            async_read_strategy: core::sync::atomic::AtomicU8::new(
+                crate::tree_store::page_store::io::AsyncReadStrategy::DEFAULT as u8,
+            ),
         }
     }
 
@@ -300,6 +309,47 @@ impl CheckedBackend {
         result.map_err(StorageError::from)
     }
 
+    #[cfg(all(target_os = "linux", feature = "tokio"))]
+    pub(crate) fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.file.raw_fd()
+    }
+
+    // Admits an access of the backend's data, as enter() does, and records a failure of it
+    #[cfg(all(target_os = "linux", feature = "tokio"))]
+    pub(crate) fn with_gate<T>(
+        &self,
+        access: impl FnOnce() -> core::result::Result<T, std::io::Error>,
+    ) -> Result<T> {
+        let _gate = self.enter()?;
+        access().map_err(|err| {
+            self.io_failed.store(true, Ordering::Release);
+            StorageError::Io(err)
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tokio"))]
+    pub(crate) fn check_failure_pub(&self) -> Result<()> {
+        self.check_failure()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tokio"))]
+    pub(crate) fn read_into(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read(offset, out)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tokio"))]
+    pub(crate) fn latch_io_failure(&self) {
+        self.io_failed.store(true, Ordering::Release);
+    }
+
+    // A buffer is allocated directly as an `Arc<[u8]>`, rather than read into a `Vec<u8>` that is
+    // then copied into one. It is zero-filled because `StorageBackend::read` takes `&mut [u8]`.
+    pub(crate) fn read_page(&self, offset: u64, len: usize) -> Result<Arc<[u8]>> {
+        let mut arc = zero_filled_arc(len);
+        self.read(offset, Arc::get_mut(&mut arc).unwrap())?;
+        Ok(arc)
+    }
+
     fn set_len(&self, len: u64) -> Result<()> {
         let _gate = self.enter()?;
         let result = self.file.set_len(len);
@@ -347,7 +397,7 @@ enum Writeback {
 }
 
 pub(super) struct PagedCachedFile {
-    file: CheckedBackend,
+    file: Arc<CheckedBackend>,
     page_size: u64,
     // Dynamic cache partitioning.  Three invariants:
     //
@@ -419,7 +469,7 @@ impl PagedCachedFile {
             .collect();
 
         Self {
-            file: CheckedBackend::new(file),
+            file: Arc::new(CheckedBackend::new(file)),
             page_size,
             read_cache_bytes: AtomicUsize::new(0),
             read_cache_transaction_id: Mutex::new(None),
@@ -504,6 +554,16 @@ impl PagedCachedFile {
     fn write_buffer_stripe(&self, offset: u64) -> &Arc<Mutex<LRUWriteCache>> {
         let stripe: usize = (offset % Self::lock_stripes()).try_into().unwrap();
         &self.write_buffer[stripe]
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(super) fn set_async_read_strategy(
+        &self,
+        strategy: crate::tree_store::page_store::io::AsyncReadStrategy,
+    ) {
+        self.file
+            .async_read_strategy
+            .store(strategy as u8, Ordering::Release);
     }
 
     #[allow(clippy::unused_self)]
@@ -765,18 +825,20 @@ impl PagedCachedFile {
         Ok(buffer)
     }
 
-    // Like `read_direct`, but writes directly into an `Arc<[u8]>` instead of a
-    // `Vec<u8>` that is then copied into an `Arc`. The buffer is zero-filled
-    // because `StorageBackend::read` takes `&mut [u8]`.
-    fn read_direct_into_arc(&self, offset: u64, len: usize) -> Result<Arc<[u8]>> {
-        let mut arc = zero_filled_arc(len);
-        self.file.read(offset, Arc::get_mut(&mut arc).unwrap())?;
-        Ok(arc)
+    #[cfg(test)]
+    pub(super) fn read(&self, offset: u64, len: usize, hint: PageHint) -> Result<Arc<[u8]>> {
+        run_sync(self.read_with::<InlineIo>(offset, len, hint))
     }
 
-    // Read with caching. Caller must not read overlapping ranges without first calling invalidate_cache().
-    // Doing so will not cause UB, but is a logic error.
-    pub(super) fn read(&self, offset: u64, len: usize, hint: PageHint) -> Result<Arc<[u8]>> {
+    // Read with caching, with the backend read on a cache miss performed by IO. No lock is held
+    // across that read. Caller must not read overlapping ranges without first calling
+    // invalidate_cache(). Doing so will not cause UB, but is a logic error.
+    pub(super) async fn read_with<IO: PageIo>(
+        &self,
+        offset: u64,
+        len: usize,
+        hint: PageHint,
+    ) -> Result<Arc<[u8]>> {
         debug_assert_eq!(0, offset % self.page_size);
         // Before the hit counter: see cache_stats()
         #[cfg(feature = "cache_metrics")]
@@ -838,7 +900,7 @@ impl PagedCachedFile {
             }
         }
 
-        let buffer = self.read_direct_into_arc(offset, len)?;
+        let buffer = IO::read(&self.file, offset, len).await?;
 
         // Pages a non-durable commit left in the write buffer would otherwise hold up to half the
         // cache until the next durable commit. They can always be written out, so reclaim their
@@ -1099,7 +1161,7 @@ impl PagedCachedFile {
                 self.writes_hits.fetch_add(1, Ordering::AcqRel);
                 zero_filled_arc(len)
             } else {
-                self.read_direct_into_arc(offset, len)?
+                self.file.read_page(offset, len)?
             };
             lock.insert(offset, result);
             lock.take_value(offset).unwrap()

@@ -2,11 +2,15 @@ use crate::KeyRange;
 use crate::db::TransactionGuard;
 use crate::sealed::Sealed;
 use crate::sync::Mutex;
+use crate::tree_store::EntryGuard;
+#[cfg(feature = "tokio")]
+use crate::tree_store::TokioIo;
 use crate::tree_store::{
     AccessGuardMutInPlace, Btree, BtreeCursor, BtreeCursorMut, BtreeCursorRange, BtreeExtractIf,
     BtreeHeader, BtreeMut, MAX_VALUE_LENGTH, PageAllocator, PageHint, PageNumber, PageResolver,
     PageTracker, RawBtree, ScopedBorrow, check_entry_lengths,
 };
+use crate::tree_store::{InlineIo, PageIo, run_sync};
 use crate::types::{Key, MutInPlaceValue, Value};
 use crate::{AccessGuard, AccessGuardMut, CursorError, StorageError, WriteTransaction};
 use crate::{Result, TableHandle};
@@ -16,6 +20,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::fmt::{Debug, Formatter};
+#[cfg(feature = "tokio")]
+use core::future::Future;
 use core::ops::Bound;
 
 /// Informational storage stats about a table
@@ -701,11 +707,39 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
         guard: Arc<TransactionGuard>,
         mem: PageResolver,
     ) -> Result<ReadOnlyTable<K, V>> {
+        run_sync(Self::new_with::<InlineIo>(
+            name, root_page, hint, guard, mem,
+        ))
+    }
+
+    pub(crate) async fn new_with<IO: PageIo>(
+        name: String,
+        root_page: Option<BtreeHeader>,
+        hint: PageHint,
+        guard: Arc<TransactionGuard>,
+        mem: PageResolver,
+    ) -> Result<ReadOnlyTable<K, V>> {
         Ok(ReadOnlyTable {
             name,
-            tree: Btree::new(root_page, hint, guard.clone(), mem)?,
+            tree: Btree::new_with::<IO>(root_page, hint, guard.clone(), mem).await?,
             transaction_guard: guard,
         })
+    }
+
+    /// Returns the value corresponding to the given key, without blocking the executor while
+    /// pages are read
+    ///
+    /// Like [`ReadableTable::get()`]. Must be called from within a tokio runtime.
+    #[cfg(feature = "tokio")]
+    pub fn get_async<'a>(
+        &self,
+        key: impl Borrow<K::SelfType<'a>>,
+    ) -> impl Future<Output = Result<Option<AccessGuard<'_, V>>>> {
+        // The future holds the key's encoding in a type that does not depend on K. Holding K's
+        // own types across the await would make it Send only for a particular lifetime of a
+        // lifetime-generic key, such as &[u8], which tokio::spawn() rejects
+        let key = KeyBytes::new(K::as_bytes(key.borrow()).as_ref());
+        async move { self.tree.get_with::<TokioIo>(key.as_slice()).await }
     }
 
     /// This method is like [`ReadableTable::get()`], but the returned [`OwnedAccessGuard`] is
@@ -943,31 +977,89 @@ impl<K: Key + 'static, V: Value + 'static> Range<'_, K, V> {
 #[cfg(doctest)]
 mod range_keeps_the_table_borrowed {}
 
+#[cfg(feature = "tokio")]
+enum KeyBytes {
+    Inline {
+        len: u8,
+        data: [u8; KeyBytes::INLINE],
+    },
+    Heap(Vec<u8>),
+}
+
+#[cfg(feature = "tokio")]
+impl KeyBytes {
+    const INLINE: usize = 64;
+
+    fn new(bytes: &[u8]) -> Self {
+        if bytes.len() <= Self::INLINE {
+            let mut data = [0; Self::INLINE];
+            data[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len().try_into().unwrap(),
+                data,
+            }
+        } else {
+            Self::Heap(bytes.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, data } => &data[..usize::from(*len)],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl<'a, K: Key + 'static, V: Value + 'static> Range<'a, K, V> {
+    /// Like [`Iterator::next`], without blocking the executor while pages are read
+    ///
+    /// Must be called from within a tokio runtime. If the returned future is dropped before it
+    /// completes, the range is left where it was, as though it had not been called.
+    #[allow(clippy::type_complexity)]
+    pub async fn next_async(&mut self) -> Option<Result<(AccessGuard<'a, K>, AccessGuard<'a, V>)>> {
+        self.inner
+            .next_with::<TokioIo>()
+            .await
+            .map(|x| x.map(entry_guards))
+    }
+
+    /// Like [`DoubleEndedIterator::next_back`], without blocking the executor while pages are
+    /// read
+    ///
+    /// See [`Self::next_async`].
+    #[allow(clippy::type_complexity)]
+    pub async fn next_back_async(
+        &mut self,
+    ) -> Option<Result<(AccessGuard<'a, K>, AccessGuard<'a, V>)>> {
+        self.inner
+            .next_back_with::<TokioIo>()
+            .await
+            .map(|x| x.map(entry_guards))
+    }
+}
+
+fn entry_guards<'a, K: Key + 'static, V: Value + 'static>(
+    entry: EntryGuard<K, V>,
+) -> (AccessGuard<'a, K>, AccessGuard<'a, V>) {
+    let (page, key_range, value_range) = entry.into_raw();
+    let key = AccessGuard::with_page(page.clone(), key_range);
+    let value = AccessGuard::with_page(page, value_range);
+    (key, value)
+}
+
 impl<'a, K: Key + 'static, V: Value + 'static> Iterator for Range<'a, K, V> {
     type Item = Result<(AccessGuard<'a, K>, AccessGuard<'a, V>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|x| {
-            x.map(|entry| {
-                let (page, key_range, value_range) = entry.into_raw();
-                let key = AccessGuard::with_page(page.clone(), key_range);
-                let value = AccessGuard::with_page(page, value_range);
-                (key, value)
-            })
-        })
+        self.inner.next().map(|x| x.map(entry_guards))
     }
 }
 
 impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Range<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|x| {
-            x.map(|entry| {
-                let (page, key_range, value_range) = entry.into_raw();
-                let key = AccessGuard::with_page(page.clone(), key_range);
-                let value = AccessGuard::with_page(page, value_range);
-                (key, value)
-            })
-        })
+        self.inner.next_back().map(|x| x.map(entry_guards))
     }
 }
 

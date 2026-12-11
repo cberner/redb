@@ -19,7 +19,7 @@ pub(crate) use btree_base::{
 };
 pub(crate) use btree_cursor::{BtreeCursor, BtreeCursorMut};
 pub(crate) use btree_cursor_range::BtreeCursorRange;
-pub(crate) use btree_iters::{AllPageNumbersBtreeIter, encode_bounds};
+pub(crate) use btree_iters::{AllPageNumbersBtreeIter, EntryGuard, encode_bounds};
 #[cfg(test)]
 pub(crate) use btree_pack::{TreeShape, check_tree};
 pub(crate) use extract_if::BtreeExtractIf;
@@ -27,6 +27,11 @@ pub(crate) use multimap_btree::{DynamicCollection, DynamicCollectionType, multim
 pub(crate) use page_store::ReadOnlyBackend;
 #[cfg(feature = "std")]
 pub use page_store::file_backend;
+#[cfg(feature = "tokio")]
+pub use page_store::io::AsyncReadStrategy;
+#[cfg(feature = "tokio")]
+pub(crate) use page_store::io::TokioIo;
+pub(crate) use page_store::io::{InlineIo, PageIo, run_sync};
 pub(crate) use page_store::{
     AllocationPolicy, DatabaseLayout, FILE_FORMAT_VERSION3, HeaderGuard, MAX_VALUE_LENGTH,
     PAGE_SIZE, Page, PageAllocator, PageHint, PageNumber, PageNumberHashMap, PageNumberHashSet,

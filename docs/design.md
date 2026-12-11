@@ -688,6 +688,25 @@ Some features are not supported in multi-process concurrency modes.
   a process may be concurrently modifying the database.
 * Ephemeral savepoints are not supported in multi-writer mode.
 
+# Async reads
+The read path, from a B-tree lookup or range step down to the page cache, is written once as async
+code that is generic over how a page missing from the cache is read from the backend. The sync API
+drives it with a stub executor (`run_sync()`) and an I/O implementation that reads on the calling
+thread, whose futures are always ready on their first poll, so it compiles down to the same
+synchronous code. The async API drives the same code with an implementation that does not block
+the executor. On Linux, it reads on the calling thread with `preadv2(RWF_NOWAIT)`, which succeeds
+only if the OS has the data cached, and otherwise submits the read to an `io_uring` that redb
+shares across the process; a thread owned by redb waits for its completions and wakes the futures,
+so any executor can drive them. Elsewhere, or if `io_uring` is unavailable, it reads on tokio's
+blocking thread pool. A read's buffer belongs to the ring until the read completes, so dropping its
+future is safe.
+
+Code on that path must not hold a lock across an `.await`, since an async read can suspend there.
+The futures of the async API are asserted to be `Send` by the tests, which catches a std lock guard
+held across one. The code must also be cancel-safe: a range step that is dropped while its page is
+being read leaves the range where it was, which is why a step loads the adjacent leaf before
+modifying the cursor's path.
+
 # Version changes
 ## v1
 Initial file format

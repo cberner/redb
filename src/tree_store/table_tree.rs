@@ -7,9 +7,9 @@ use crate::tree_store::multimap_btree::{
     finalize_tree_and_subtree_checksums, verify_tree_and_subtree_checksums,
 };
 use crate::tree_store::{
-    Btree, BtreeCursorRange, BtreeMut, InternalTableDefinition, PageAllocator, PageHint,
-    PageNumber, PageNumberHashMap, PageNumberHashSet, PageResolver, PageTracker, RawBtree,
-    TableType, multimap_btree_stats,
+    Btree, BtreeCursorRange, BtreeMut, InlineIo, InternalTableDefinition, PageAllocator, PageHint,
+    PageIo, PageNumber, PageNumberHashMap, PageNumberHashSet, PageResolver, PageTracker, RawBtree,
+    TableType, multimap_btree_stats, run_sync,
 };
 use crate::types::{Key, Value};
 use crate::{DatabaseStats, Result};
@@ -82,8 +82,22 @@ impl TableTree {
         guard: Arc<TransactionGuard>,
         mem: PageResolver,
     ) -> Result<Self> {
+        run_sync(Self::new_with::<InlineIo>(
+            master_root,
+            page_hint,
+            guard,
+            mem,
+        ))
+    }
+
+    pub(crate) async fn new_with<IO: PageIo>(
+        master_root: Option<BtreeHeader>,
+        page_hint: PageHint,
+        guard: Arc<TransactionGuard>,
+        mem: PageResolver,
+    ) -> Result<Self> {
         Ok(Self {
-            tree: Btree::new(master_root, page_hint, guard, mem.clone())?,
+            tree: Btree::new_with::<IO>(master_root, page_hint, guard, mem.clone()).await?,
             mem,
         })
     }
@@ -171,7 +185,15 @@ impl TableTree {
         name: &str,
         table_type: TableType,
     ) -> Result<Option<InternalTableDefinition>, TableError> {
-        if let Some(guard) = self.tree.get(&name)? {
+        run_sync(self.get_table_untyped_with::<InlineIo>(name, table_type))
+    }
+
+    pub(crate) async fn get_table_untyped_with<IO: PageIo>(
+        &self,
+        name: &str,
+        table_type: TableType,
+    ) -> Result<Option<InternalTableDefinition>, TableError> {
+        if let Some(guard) = self.tree.get_with::<IO>(name.as_bytes()).await? {
             let definition = guard.value();
             definition.check_match_untyped(table_type, name)?;
             Ok(Some(definition))
@@ -186,8 +208,16 @@ impl TableTree {
         name: &str,
         table_type: TableType,
     ) -> Result<Option<InternalTableDefinition>, TableError> {
+        run_sync(self.get_table_with::<K, V, InlineIo>(name, table_type))
+    }
+
+    pub(crate) async fn get_table_with<K: Key, V: Value, IO: PageIo>(
+        &self,
+        name: &str,
+        table_type: TableType,
+    ) -> Result<Option<InternalTableDefinition>, TableError> {
         Ok(
-            if let Some(definition) = self.get_table_untyped(name, table_type)? {
+            if let Some(definition) = self.get_table_untyped_with::<IO>(name, table_type).await? {
                 // Do additional checks on the types to be sure they match
                 definition.check_match::<K, V>(table_type, name)?;
                 Some(definition)
