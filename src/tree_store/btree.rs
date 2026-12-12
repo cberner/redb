@@ -960,6 +960,7 @@ impl RawBtree {
         Ok(self.root.map_or(0, |x| x.length))
     }
 
+    #[cfg(test)]
     pub(crate) fn verify_checksum(&self) -> Result<bool> {
         if let Some(header) = self.root {
             let mut visited = Vec::new();
@@ -972,6 +973,7 @@ impl RawBtree {
 
     // `visited` is the current path, which catches cycles. `budget` caps the visits at the page
     // count, since a tree with shared pages could otherwise take exponential time to walk
+    #[cfg(test)]
     fn verify_checksum_helper(
         &self,
         page_number: PageNumber,
@@ -1076,17 +1078,6 @@ impl<K: Key, V: Value> Btree<K, V> {
 
     pub(crate) fn get_root(&self) -> Option<BtreeHeader> {
         self.root
-    }
-
-    pub(crate) fn verify_checksum(&self) -> Result<bool> {
-        RawBtree::new(
-            self.get_root(),
-            K::fixed_width(),
-            V::fixed_width(),
-            self.mem.clone(),
-            self.hint,
-        )
-        .verify_checksum()
     }
 
     pub(crate) fn visit_all_pages<F>(&self, visitor: F) -> Result

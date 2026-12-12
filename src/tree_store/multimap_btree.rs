@@ -7,8 +7,8 @@ use crate::tree_store::btree_base::{
 use crate::tree_store::btree_pack::pack_tree;
 use crate::tree_store::multimap_btree::DynamicCollectionType::{Inline, SubtreeV2};
 use crate::tree_store::{
-    AllPageNumbersBtreeIter, BtreeHeader, BtreeStats, Page, PageAllocator, PageHint, PageNumber,
-    PageNumberHashMap, PageResolver, PageTracker, RawBtree,
+    BtreeHeader, BtreeStats, Page, PageAllocator, PageHint, PageNumber, PageNumberHashMap,
+    PageResolver, PageTracker,
 };
 use crate::types::{Key, TypeName, Value};
 use crate::{Result, StorageError};
@@ -152,51 +152,6 @@ fn multimap_stats_helper(
         }
         _ => unreachable!(),
     }
-}
-
-// Verify all the checksums in the tree, including any Dynamic collection subtrees
-pub(super) fn verify_tree_and_subtree_checksums(
-    root: Option<BtreeHeader>,
-    key_size: Option<usize>,
-    value_size: Option<usize>,
-    mem: PageResolver,
-    hint: PageHint,
-) -> Result<bool> {
-    if let Some(header) = root {
-        if !RawBtree::new(
-            Some(header),
-            key_size,
-            DynamicCollection::<()>::fixed_width_with(value_size),
-            mem.clone(),
-            hint,
-        )
-        .verify_checksum()?
-        {
-            return Ok(false);
-        }
-
-        let table_pages_iter =
-            AllPageNumbersBtreeIter::new(header.root, key_size, mem.clone(), hint);
-        for table_page in table_pages_iter {
-            let page = mem.get_page(table_page?, hint)?;
-            let subtree_roots = parse_subtree_roots(&page, key_size, value_size)?;
-            for header in subtree_roots {
-                if !RawBtree::new(
-                    Some(header),
-                    value_size,
-                    <()>::fixed_width(),
-                    mem.clone(),
-                    hint,
-                )
-                .verify_checksum()?
-                {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-
-    Ok(true)
 }
 
 // Relocate all subtrees to lower index pages, if possible

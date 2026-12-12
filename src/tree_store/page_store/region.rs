@@ -101,7 +101,7 @@ impl RegionTracker {
     }
 }
 
-pub(super) struct Allocators {
+pub(crate) struct Allocators {
     pub(super) region_tracker: RegionTracker,
     pub(super) region_allocators: Vec<BuddyAllocator>,
 }
@@ -119,6 +119,36 @@ impl Allocators {
             );
             let max_order = allocator.get_max_order();
             region_tracker.mark_free(max_order, i);
+            region_allocators.push(allocator);
+        }
+
+        Self {
+            region_tracker,
+            region_allocators,
+        }
+    }
+
+    pub(crate) fn from_occupied_bitmaps(
+        layout: DatabaseLayout,
+        occupied_per_region: Vec<Vec<u64>>,
+    ) -> Self {
+        let num_regions = layout.num_regions();
+        assert_eq!(occupied_per_region.len(), num_regions as usize);
+        let initial_regions = max(INITIAL_REGIONS, num_regions);
+        let mut region_tracker = RegionTracker::new(initial_regions, MAX_MAX_PAGE_ORDER + 1);
+        let max_page_capacity = layout.full_region_layout().num_pages();
+        let mut region_allocators = Vec::with_capacity(num_regions as usize);
+        for (i, occupied) in occupied_per_region.into_iter().enumerate() {
+            let region_index: u32 = i.try_into().unwrap();
+            let region_layout = layout.region_layout(region_index);
+            let allocator = BuddyAllocator::from_occupied_bitmap(
+                occupied,
+                region_layout.num_pages(),
+                max_page_capacity,
+            );
+            if let Some(highest) = allocator.highest_free_order() {
+                region_tracker.mark_free(highest, region_index);
+            }
             region_allocators.push(allocator);
         }
 
