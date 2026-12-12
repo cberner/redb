@@ -23,6 +23,41 @@ fn buddy_page(page_number: u32) -> u32 {
     page_number ^ 1
 }
 
+#[inline]
+fn mask_trailing_bits_one(words: &mut [u64], len: u32) {
+    let rem = len % 64;
+    if rem != 0
+        && let Some(last) = words.last_mut()
+    {
+        *last |= u64::MAX << rem;
+    }
+}
+
+#[inline]
+fn compact_even_bits(mut x: u64) -> u32 {
+    x &= 0x5555_5555_5555_5555;
+    x = (x | (x >> 1)) & 0x3333_3333_3333_3333;
+    x = (x | (x >> 2)) & 0x0F0F_0F0F_0F0F_0F0F;
+    x = (x | (x >> 4)) & 0x00FF_00FF_00FF_00FF;
+    x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFF;
+    x = (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF;
+    u32::try_from(x).unwrap()
+}
+
+// Given an occupancy word (`1 = allocated or padding`, `0 = free`), computes:
+// - the free-bitmap word at this order (`0 = free at this exact order`, `1 = allocated/merged/padding`),
+// - the compacted 32-bit occupancy word for `order + 1` (`1 = at least one child occupied`).
+#[inline]
+fn split_and_merge_word(w: u64) -> (u64, u32) {
+    const EVEN_MASK: u64 = 0x5555_5555_5555_5555;
+    let pair_occ_even = (w & EVEN_MASK) | ((w >> 1) & EVEN_MASK);
+    // Where both buddies are 0 (free), they merge into order+1, so both become 1 at this order.
+    // Because padding bits >= len are 1, a trailing odd free bit pairs with 1 and stays 0.
+    let both_free_even = (!pair_occ_even) & EVEN_MASK;
+    let free_word = w | both_free_even | (both_free_even << 1);
+    (free_word, compact_even_bits(pair_occ_even))
+}
+
 // Handles allocation of dynamically sized pages, supports pages of up to page_size * 2^max_order bytes
 //
 // Pages are marked free at only a single order, and it must always be the largest order
@@ -70,6 +105,69 @@ impl BuddyAllocator {
             len: num_pages,
             max_order,
         }
+    }
+
+    // Builds a BuddyAllocator directly from an order-0 occupancy bitset (`1 = allocated`,
+    // `0 = free`), producing the exact same internal bitmaps as `Self::new` followed by
+    // `record_alloc` for each occupied page.
+    pub(crate) fn from_occupied_bitmap(
+        mut occupied: Vec<u64>,
+        num_pages: u32,
+        max_page_capacity: u32,
+    ) -> Self {
+        assert_eq!(occupied.len(), num_pages.div_ceil(64) as usize);
+        let max_order = calculate_usable_order(max_page_capacity);
+        let mut free = Vec::with_capacity(usize::from(max_order) + 1);
+        let mut len_o = num_pages;
+        let mut cap_o = max_page_capacity;
+
+        for order in 0..=max_order {
+            if len_o == 0 {
+                free.push(BtreeBitmap::from_leaf_words(0, Vec::new(), cap_o));
+                occupied.clear();
+            } else {
+                mask_trailing_bits_one(&mut occupied, len_o);
+                if order == max_order {
+                    free.push(BtreeBitmap::from_leaf_words(
+                        len_o,
+                        core::mem::take(&mut occupied),
+                        cap_o,
+                    ));
+                } else {
+                    let len_next = next_higher_order(len_o);
+                    let next_words_len = len_next.div_ceil(64) as usize;
+                    let mut next_occ = Vec::with_capacity(next_words_len);
+                    let mut free_words = Vec::with_capacity(occupied.len());
+                    let mut iter = occupied.iter().copied();
+                    while let Some(w0) = iter.next() {
+                        let (f0, lo32) = split_and_merge_word(w0);
+                        free_words.push(f0);
+                        if let Some(w1) = iter.next() {
+                            let (f1, hi32) = split_and_merge_word(w1);
+                            free_words.push(f1);
+                            if next_occ.len() < next_words_len {
+                                next_occ.push(u64::from(lo32) | (u64::from(hi32) << 32));
+                            }
+                        } else if next_occ.len() < next_words_len {
+                            next_occ.push(u64::from(lo32) | (u64::from(u32::MAX) << 32));
+                        }
+                    }
+                    debug_assert_eq!(next_occ.len(), next_words_len);
+                    free.push(BtreeBitmap::from_leaf_words(len_o, free_words, cap_o));
+                    occupied = next_occ;
+                }
+            }
+            len_o = next_higher_order(len_o);
+            cap_o = next_higher_order(cap_o);
+        }
+
+        let result = Self {
+            free,
+            len: num_pages,
+            max_order,
+        };
+        result.debug_check_consistency();
+        result
     }
 
     pub(crate) fn xxh3_hash(&self) -> u128 {
@@ -372,6 +470,7 @@ impl BuddyAllocator {
     // large for this region, the page is out of range, or the space is already in use. Rebuilding
     // the allocator state feeds this page numbers read from the file, where any of the three means
     // the file is corrupt; the callers that compute page numbers themselves assert instead.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn record_alloc(&mut self, page_number: u32, order: u8) -> bool {
         // Split parent pages as necessary, and update the free index
@@ -535,5 +634,105 @@ mod test {
         let buddy_state_bytes = free_state_bytes + allocated_state_bytes + 21 * 2 * 4 + 8;
 
         assert!((allocator.to_vec().len() as u64) <= buddy_state_bytes);
+    }
+
+    #[test]
+    fn from_occupied_bitmap_matches_record_alloc() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(0xB0DD_1E57_9876_5432);
+        let configs = [
+            (1u32, 1u32),
+            (1, 64),
+            (2, 64),
+            (3, 64),
+            (7, 64),
+            (10, 1024),
+            (63, 64),
+            (64, 64),
+            (65, 128),
+            (127, 256),
+            (128, 256),
+            (129, 256),
+            (255, 1024),
+            (256, 1024),
+            (257, 1024),
+            (513, 4096),
+            (4095, 1_048_576),
+            (4096, 1_048_576),
+            (4097, 1_048_576),
+        ];
+
+        for (num_pages, max_cap) in configs {
+            for mode in 0..5 {
+                let mut reference = BuddyAllocator::new(num_pages, max_cap);
+                let mut occupied = alloc::vec![0u64; num_pages.div_ceil(64) as usize];
+
+                let mark_range = |start: u32, order: u8, occ: &mut [u64]| {
+                    let count = 1u32 << order;
+                    for p in start..(start + count) {
+                        occ[(p / 64) as usize] |= 1u64 << (p % 64);
+                    }
+                };
+
+                match mode {
+                    0 => {
+                        // Completely empty (all free)
+                    }
+                    1 => {
+                        // Completely full
+                        for p in 0..num_pages {
+                            assert!(reference.record_alloc(p, 0));
+                            mark_range(p, 0, &mut occupied);
+                        }
+                    }
+                    2 => {
+                        // Alternating order-0 allocations
+                        for p in (0..num_pages).step_by(2) {
+                            assert!(reference.record_alloc(p, 0));
+                            mark_range(p, 0, &mut occupied);
+                        }
+                    }
+                    3 => {
+                        // Only last page allocated
+                        assert!(reference.record_alloc(num_pages - 1, 0));
+                        mark_range(num_pages - 1, 0, &mut occupied);
+                    }
+                    _ => {
+                        // Random mix of multi-order allocations
+                        let max_order = reference.get_max_order().min(8);
+                        let attempts = (num_pages / 2).clamp(4, 512);
+                        for _ in 0..attempts {
+                            let order = rng.random_range(0..=max_order);
+                            let slots = num_pages >> order;
+                            if slots == 0 {
+                                continue;
+                            }
+                            let idx = rng.random_range(0..slots);
+                            let start = idx << order;
+                            let count = 1u32 << order;
+                            let conflict = (start..(start + count))
+                                .any(|p| (occupied[(p / 64) as usize] & (1u64 << (p % 64))) != 0);
+                            if !conflict {
+                                assert!(reference.record_alloc(idx, order));
+                                mark_range(start, order, &mut occupied);
+                            }
+                        }
+                    }
+                }
+
+                let bulk = BuddyAllocator::from_occupied_bitmap(occupied, num_pages, max_cap);
+                assert_eq!(
+                    bulk.to_vec(),
+                    reference.to_vec(),
+                    "num_pages={num_pages} max_cap={max_cap} mode={mode}"
+                );
+                assert_eq!(bulk.xxh3_hash(), reference.xxh3_hash());
+                assert_eq!(bulk.count_free_pages(), reference.count_free_pages());
+                assert_eq!(bulk.trailing_free_pages(), reference.trailing_free_pages());
+                assert_eq!(bulk.highest_free_order(), reference.highest_free_order());
+            }
+        }
     }
 }

@@ -11,7 +11,7 @@ fn round_up_to_multiple_of(value: u64, multiple: u64) -> u64 {
 // Regions are laid out starting with the allocator state header, followed by the pages aligned
 // to the next page
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct RegionLayout {
+pub(crate) struct RegionLayout {
     num_pages: u32,
     // Offset where data pages start
     header_pages: u32,
@@ -28,7 +28,7 @@ impl RegionLayout {
         }
     }
 
-    pub(super) fn calculate(
+    pub(crate) fn calculate(
         desired_usable_bytes: u64,
         page_capacity: u32,
         region_header_pages: u32,
@@ -54,7 +54,7 @@ impl RegionLayout {
         self.header_pages
     }
 
-    pub(super) fn num_pages(&self) -> u32 {
+    pub(crate) fn num_pages(&self) -> u32 {
         self.num_pages
     }
 
@@ -62,11 +62,11 @@ impl RegionLayout {
         self.page_size
     }
 
-    pub(super) fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         u64::from(self.header_pages) * u64::from(self.page_size) + self.usable_bytes()
     }
 
-    pub(super) fn usable_bytes(&self) -> u64 {
+    pub(crate) fn usable_bytes(&self) -> u64 {
         u64::from(self.page_size) * u64::from(self.num_pages)
     }
 }
@@ -151,7 +151,7 @@ impl DatabaseLayout {
         }
     }
 
-    pub(super) fn calculate(
+    pub(crate) fn calculate(
         desired_usable_bytes: u64,
         page_capacity: u32,
         region_header_pages: u32,
@@ -201,7 +201,7 @@ impl DatabaseLayout {
         }
     }
 
-    pub(super) fn full_region_layout(&self) -> &RegionLayout {
+    pub(crate) fn full_region_layout(&self) -> &RegionLayout {
         &self.full_region_layout
     }
 
@@ -213,7 +213,7 @@ impl DatabaseLayout {
         self.num_full_regions
     }
 
-    pub(super) fn num_regions(&self) -> u32 {
+    pub(crate) fn num_regions(&self) -> u32 {
         if self.trailing_partial_region.is_some() {
             self.num_full_regions + 1
         } else {
@@ -221,12 +221,12 @@ impl DatabaseLayout {
         }
     }
 
-    pub(super) fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         let last = self.num_regions() - 1;
         self.region_base_address(last) + self.region_layout(last).len()
     }
 
-    pub(super) fn usable_bytes(&self) -> u64 {
+    pub(crate) fn usable_bytes(&self) -> u64 {
         let trailing = self
             .trailing_partial_region
             .as_ref()
@@ -241,7 +241,7 @@ impl DatabaseLayout {
             + u64::from(region) * self.full_region_layout.len()
     }
 
-    pub(super) fn region_layout(&self, region: u32) -> RegionLayout {
+    pub(crate) fn region_layout(&self, region: u32) -> RegionLayout {
         assert!(region < self.num_regions());
         if region == self.num_full_regions {
             self.trailing_partial_region.unwrap()

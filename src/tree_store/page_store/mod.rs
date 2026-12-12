@@ -21,13 +21,14 @@ pub(crate) use backends::ReadOnlyBackend;
 pub(crate) use base::{
     MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageHint, PageNumber, PageTracker, ScopedBorrow,
 };
-pub(crate) use fast_hash::{PageNumberHashMap, PageNumberHashSet};
+pub(crate) use fast_hash::{FastHashMapU64, FastHashSetU64, PageNumberHashMap, PageNumberHashSet};
 pub(crate) use header::PAGE_SIZE;
 pub(crate) use layout::DatabaseLayout;
 pub(crate) use page_manager::{
-    AllocationPolicy, FILE_FORMAT_VERSION3, HeaderGuard, PageAllocator, PageResolver, ShrinkPolicy,
-    TransactionalMemory, WriterLock, xxh3_checksum,
+    AllocationPolicy, FILE_FORMAT_VERSION3, HeaderGuard, MAX_MAX_PAGE_ORDER, PageAllocator,
+    PageResolver, ScanGeometry, ShrinkPolicy, TransactionalMemory, WriterLock, xxh3_checksum,
 };
+pub(crate) use region::Allocators;
 pub use savepoint::Savepoint;
 pub(crate) use savepoint::SerializedSavepoint;
 
