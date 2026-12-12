@@ -7,7 +7,7 @@ use crate::tree_store::{
     BtreeHeader, DynamicCollection, PageAllocator, PageHint, PageNumber, PageNumberHashMap,
     PageResolver,
 };
-use crate::{Key, Result, TableError, TypeName, Value};
+use crate::{Key, Result, StorageError, TableError, TypeName, Value};
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -331,7 +331,127 @@ impl InternalTableDefinition {
         Ok(Some(root))
     }
 
-    fn private_get_root(&self) -> Option<BtreeHeader> {
+    pub(super) fn try_from_bytes(data: &[u8]) -> Result<Self> {
+        let corrupted = || {
+            StorageError::Corrupted(alloc::string::ToString::to_string(
+                "Corrupted InternalTableDefinition",
+            ))
+        };
+        let mut offset = 0usize;
+        let table_type_byte = *data.get(offset).ok_or_else(corrupted)?;
+        let table_type = match table_type_byte {
+            3 => TableType::Normal,
+            4 => TableType::Multimap,
+            _ => return Err(corrupted()),
+        };
+        offset += 1;
+
+        let end = offset.checked_add(size_of::<u64>()).ok_or_else(corrupted)?;
+        let table_length = u64::from_le_bytes(
+            data.get(offset..end)
+                .ok_or_else(corrupted)?
+                .try_into()
+                .unwrap(),
+        );
+        offset = end;
+
+        let non_null = *data.get(offset).ok_or_else(corrupted)? != 0;
+        offset += 1;
+        let end = offset
+            .checked_add(BtreeHeader::serialized_size())
+            .ok_or_else(corrupted)?;
+        let root_slice = data.get(offset..end).ok_or_else(corrupted)?;
+        let table_root = if non_null {
+            Some(BtreeHeader::from_le_bytes(root_slice.try_into().unwrap()))
+        } else {
+            None
+        };
+        offset = end;
+
+        let non_null = *data.get(offset).ok_or_else(corrupted)? != 0;
+        offset += 1;
+        let end = offset.checked_add(size_of::<u32>()).ok_or_else(corrupted)?;
+        let fixed_key_raw = u32::from_le_bytes(
+            data.get(offset..end)
+                .ok_or_else(corrupted)?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let fixed_key_size = non_null.then_some(fixed_key_raw);
+        offset = end;
+
+        let non_null = *data.get(offset).ok_or_else(corrupted)? != 0;
+        offset += 1;
+        let end = offset.checked_add(size_of::<u32>()).ok_or_else(corrupted)?;
+        let fixed_value_raw = u32::from_le_bytes(
+            data.get(offset..end)
+                .ok_or_else(corrupted)?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let fixed_value_size = non_null.then_some(fixed_value_raw);
+        offset = end;
+
+        let end = offset.checked_add(size_of::<u32>()).ok_or_else(corrupted)?;
+        let key_alignment = u32::from_le_bytes(
+            data.get(offset..end)
+                .ok_or_else(corrupted)?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        offset = end;
+
+        let end = offset.checked_add(size_of::<u32>()).ok_or_else(corrupted)?;
+        let value_alignment = u32::from_le_bytes(
+            data.get(offset..end)
+                .ok_or_else(corrupted)?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        offset = end;
+
+        let end = offset.checked_add(size_of::<u32>()).ok_or_else(corrupted)?;
+        let key_type_len = u32::from_le_bytes(
+            data.get(offset..end)
+                .ok_or_else(corrupted)?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        offset = end;
+
+        let end = offset.checked_add(key_type_len).ok_or_else(corrupted)?;
+        let key_type = TypeName::try_from_bytes(data.get(offset..end).ok_or_else(corrupted)?)
+            .ok_or_else(corrupted)?;
+        offset = end;
+
+        let value_type = TypeName::try_from_bytes(data.get(offset..).ok_or_else(corrupted)?)
+            .ok_or_else(corrupted)?;
+
+        Ok(match table_type {
+            TableType::Normal => InternalTableDefinition::Normal {
+                table_root,
+                table_length,
+                fixed_key_size,
+                fixed_value_size,
+                key_alignment,
+                value_alignment,
+                key_type,
+                value_type,
+            },
+            TableType::Multimap => InternalTableDefinition::Multimap {
+                table_root,
+                table_length,
+                fixed_key_size,
+                fixed_value_size,
+                key_alignment,
+                value_alignment,
+                key_type,
+                value_type,
+            },
+        })
+    }
+
+    pub(super) fn private_get_root(&self) -> Option<BtreeHeader> {
         match self {
             InternalTableDefinition::Normal { table_root, .. }
             | InternalTableDefinition::Multimap { table_root, .. } => *table_root,

@@ -120,6 +120,7 @@ impl PageResolver {
     }
 
     // The number of pages the database holds, which no tree in it can exceed
+    #[cfg(test)]
     pub(crate) fn page_capacity(&self) -> Result<u64> {
         self.mem.page_capacity()
     }
@@ -357,6 +358,27 @@ impl AllocatorState {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct HeaderRecoveryStatus {
+    pub(crate) header_clean: bool,
+    pub(crate) recovery_flag_set_on_disk: bool,
+}
+
+// Immutable file/layout geometry captured once before scanning so recovery workers read
+// pages lock-free.
+#[derive(Copy, Clone)]
+pub(crate) struct ScanGeometry {
+    pub(crate) page_size: u32,
+    pub(crate) region_size: u64,
+    pub(crate) region_header_size: u64,
+    pub(crate) layout: DatabaseLayout,
+    pub(crate) file_len: u64,
+    // True for exclusive/writable opens where layout matches file_len; false for shared
+    // multi-process ReadOnlyDatabase::verify_latest_commit where only address_range.end <= file_len
+    // and page_order <= MAX_MAX_PAGE_ORDER apply.
+    pub(crate) enforce_layout_bounds: bool,
+}
+
 struct InMemoryState {
     header: DatabaseHeader,
     allocators: AllocatorState,
@@ -364,14 +386,20 @@ struct InMemoryState {
     // to readers until a durable commit promotes it to the primary slot on disk. Protected by the
     // enclosing Mutex so updates happen atomically with the header changes they describe.
     read_from_secondary: bool,
+    // Mirrors whether RECOVERY_REQUIRED is currently durably set in the on-disk header.
+    on_disk_recovery_required: bool,
+    // Whether the last header read/reload kept the primary slot and matched the file length.
+    header_clean: bool,
 }
 
 impl InMemoryState {
-    fn new(header: DatabaseHeader) -> Self {
+    fn new(header: DatabaseHeader, status: HeaderRecoveryStatus) -> Self {
         Self {
             header,
             allocators: AllocatorState::None,
             read_from_secondary: false,
+            on_disk_recovery_required: status.recovery_flag_set_on_disk,
+            header_clean: status.header_clean,
         }
     }
 
@@ -916,13 +944,23 @@ impl TransactionalMemory {
         })
     }
 
-    fn read_file_header(
+    fn read_file_header_with_bytes(
         storage: &PagedCachedFile,
         page_size: u32,
         _header_lock: &HeaderGuard<'_>,
-    ) -> Result<UnrepairedDatabaseHeader, DatabaseError> {
+    ) -> Result<(UnrepairedDatabaseHeader, Vec<u8>), DatabaseError> {
         let header_bytes = storage.read_direct(0, DB_HEADER_SIZE)?;
-        UnrepairedDatabaseHeader::from_bytes(&header_bytes, page_size)
+        let header = UnrepairedDatabaseHeader::from_bytes(&header_bytes, page_size)?;
+        Ok((header, header_bytes))
+    }
+
+    fn read_file_header(
+        storage: &PagedCachedFile,
+        page_size: u32,
+        header_lock: &HeaderGuard<'_>,
+    ) -> Result<UnrepairedDatabaseHeader, DatabaseError> {
+        let (header, _) = Self::read_file_header_with_bytes(storage, page_size, header_lock)?;
+        Ok(header)
     }
 
     /// Reads the header, reconciling the layout against the file's length and writing back a
@@ -933,19 +971,24 @@ impl TransactionalMemory {
         concurrency_mode: ConcurrencyMode,
         page_size: usize,
         read_only: bool,
-    ) -> Result<DatabaseHeader, DatabaseError> {
+    ) -> Result<(DatabaseHeader, HeaderRecoveryStatus), DatabaseError> {
         if read_only && concurrency_mode.is_multi_process_writable() {
-            return Self::read_shared_header(
+            let header = Self::read_shared_header(
                 storage,
                 in_process_header_lock,
                 concurrency_mode,
                 page_size,
-            );
+            )?;
+            let status = HeaderRecoveryStatus {
+                header_clean: true,
+                recovery_flag_set_on_disk: header.recovery_required,
+            };
+            return Ok((header, status));
         }
-        let unrepaired = {
+        let (unrepaired, header_bytes) = {
             let header_lock =
                 Self::lock_header(storage, in_process_header_lock, concurrency_mode, false)?;
-            Self::read_file_header(storage, page_size.try_into().unwrap(), &header_lock)?
+            Self::read_file_header_with_bytes(storage, page_size.try_into().unwrap(), &header_lock)?
         };
         let file_len = storage.raw_file_len()?;
         let needs_recovery =
@@ -953,26 +996,37 @@ impl TransactionalMemory {
         if needs_recovery && read_only {
             return Err(DatabaseError::RepairAborted);
         }
-        let (mut header, _) = unrepaired.finalize(file_len)?;
+        let (mut header, clean) = unrepaired.finalize(file_len)?;
         if needs_recovery {
-            let _guard =
-                Self::lock_header(storage, in_process_header_lock, concurrency_mode, true)?;
-            if header.primary_unflushed {
-                // The writer that marked the primary died before its flush. Flushing first makes
-                // its header write durable, so the cleared header written below, which another
-                // process reads as soon as it lands, never shows a commit a power loss could lose.
+            let mut serialized = header.to_bytes(true);
+            if header.primary_unflushed
+                || !clean
+                || serialized.as_slice() != header_bytes.as_slice()
+            {
+                let _guard =
+                    Self::lock_header(storage, in_process_header_lock, concurrency_mode, true)?;
+                if header.primary_unflushed {
+                    // The writer that marked the primary died before its flush. Flushing first makes
+                    // its header write durable, so the cleared header written below, which another
+                    // process reads as soon as it lands, never shows a commit a power loss could lose.
+                    storage.flush()?;
+                    header.primary_unflushed = false;
+                    serialized = header.to_bytes(true);
+                }
+                storage
+                    .write(0, DB_HEADER_SIZE, true)?
+                    .mem_mut()
+                    .copy_from_slice(&serialized);
                 storage.flush()?;
-                header.primary_unflushed = false;
             }
-            storage
-                .write(0, DB_HEADER_SIZE, true)?
-                .mem_mut()
-                .copy_from_slice(&header.to_bytes(true));
-            storage.flush()?;
         }
         assert_eq!(header.layout().len(), storage.raw_file_len()?);
 
-        Ok(header)
+        let status = HeaderRecoveryStatus {
+            header_clean: clean,
+            recovery_flag_set_on_disk: header.recovery_required,
+        };
+        Ok((header, status))
     }
 
     /// Reads the header for a shared reader. It consults neither the layout nor the file's length:
@@ -1274,7 +1328,7 @@ impl TransactionalMemory {
         }
         // Given up before the read below takes it again: neither hold nests
         drop(init_guard);
-        let header = Self::read_header(
+        let (header, status) = Self::read_header(
             &storage,
             &in_process_header_lock,
             concurrency_mode,
@@ -1285,7 +1339,7 @@ impl TransactionalMemory {
         let layout = header.layout();
         let region_size = layout.full_region_layout().len();
         let region_header_size = layout.full_region_layout().data_section().start;
-        let state = InMemoryState::new(header);
+        let state = InMemoryState::new(header, status);
 
         assert!(page_size >= DB_HEADER_SIZE);
 
@@ -1383,6 +1437,8 @@ impl TransactionalMemory {
             let mut state = self.state.lock().unwrap();
             let changed =
                 header.primary_slot().transaction_id != state.header.primary_slot().transaction_id;
+            state.on_disk_recovery_required = header.recovery_required;
+            state.header_clean = was_clean;
             state.header = header;
             state.read_from_secondary = false;
             // Drop the previous allocator state -- it described the layout that was in memory
@@ -1491,6 +1547,7 @@ impl TransactionalMemory {
             .record_transaction_id(header.primary_slot().transaction_id);
         {
             let mut state = self.state.lock().unwrap();
+            state.on_disk_recovery_required = header.recovery_required;
             state.header = header;
             state.read_from_secondary = false;
             state.allocators = AllocatorState::None;
@@ -1502,13 +1559,78 @@ impl TransactionalMemory {
         Ok(true)
     }
 
-    pub(crate) fn begin_writable(&self) -> Result {
+    // Ensures `recovery_required` is set in memory and durably persisted in the on-disk header.
+    // Skips the header write and fsync when the on-disk header already has `recovery_required` set.
+    pub(crate) fn ensure_writable(&self) -> Result {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.header.recovery_required = true;
+            if state.on_disk_recovery_required {
+                return Ok(());
+            }
+        }
         let header_lock = self.lock_header_exclusive()?;
         let mut state = self.state.lock().unwrap();
-        assert!(!state.header.recovery_required);
         state.header.recovery_required = true;
-        self.write_header(&state.header, &header_lock)?;
-        self.storage.flush()
+        if !state.on_disk_recovery_required {
+            self.write_header(&state.header, &header_lock)?;
+            self.storage.flush()?;
+            state.on_disk_recovery_required = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn header_clean(&self) -> bool {
+        self.state.lock().unwrap().header_clean
+    }
+
+    pub(crate) fn recovery_flag_set_on_disk(&self) -> bool {
+        self.state.lock().unwrap().on_disk_recovery_required
+    }
+
+    pub(crate) fn sync_file(&self) -> Result {
+        self.storage.sync_file()
+    }
+
+    pub(crate) fn scan_geometry(&self) -> Result<ScanGeometry> {
+        let file_len = self.storage.raw_file_len()?;
+        let layout = self.state.lock().unwrap().header.layout();
+        let enforce_layout_bounds =
+            !(self.read_only && self.concurrency_mode.is_multi_process_writable());
+        Ok(ScanGeometry {
+            page_size: self.page_size,
+            region_size: self.region_size,
+            region_header_size: self.region_header_with_padding_size,
+            layout,
+            file_len,
+            enforce_layout_bounds,
+        })
+    }
+
+    pub(crate) fn read_direct_into(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.storage.read_direct_into(offset, out)
+    }
+
+    pub(crate) fn get_buffered_write(&self, offset: u64, len: usize) -> Result<Option<Arc<[u8]>>> {
+        self.storage.get_buffered_write(offset, len)
+    }
+
+    pub(crate) fn has_committed_pages_buffered(&self) -> bool {
+        self.storage.has_committed_pages_buffered()
+    }
+
+    pub(crate) fn install_rebuilt_allocators(
+        &self,
+        allocators: Allocators,
+        #[cfg(debug_assertions)] allocated_pages: PageNumberHashSet,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.allocators = AllocatorState::Loaded(allocators);
+        drop(state);
+        #[cfg(debug_assertions)]
+        {
+            *self.allocated_pages.lock().unwrap() = allocated_pages;
+        }
     }
 
     /// Whether another process may have this database open while one process writes.
@@ -1616,6 +1738,7 @@ impl TransactionalMemory {
 
     // The freed tables name pages that no page walk ever reads, so this is the only place those
     // page numbers are validated.
+    #[cfg(test)]
     pub(crate) fn mark_page_allocated(&self, page_number: PageNumber) -> Result<()> {
         Self::check_page_order(page_number)?;
         let mut state = self.state.lock().or_poisoned()?;
@@ -1670,16 +1793,6 @@ impl TransactionalMemory {
     // state clears that flag, so a handle that has just synced must set it again.
     pub(crate) fn mark_recovery_required(&self) {
         self.state.lock().unwrap().header.recovery_required = true;
-    }
-
-    // Durably clears the recovery flag, marking the repair as complete.
-    pub(crate) fn clear_recovery_required(&self) -> Result<()> {
-        let header_lock = self.lock_header_exclusive()?;
-        let mut state = self.state.lock().unwrap();
-        state.header.recovery_required = false;
-        self.write_header(&state.header, &header_lock)?;
-        self.storage.flush()?;
-        Ok(())
     }
 
     pub(crate) fn reserve_allocator_state(
@@ -1923,6 +2036,7 @@ impl TransactionalMemory {
             state.header.secondary_slot().transaction_id,
             old_transaction_id
         );
+        state.on_disk_recovery_required = header.recovery_required;
         state.header = header;
         state.read_from_secondary = false;
         drop(state);
@@ -2359,6 +2473,7 @@ impl TransactionalMemory {
     // The number of pages the database holds. A shared reader does not validate the layout, which
     // the file may also have outgrown since the open read it, so there the file's length bounds
     // the count.
+    #[cfg(test)]
     pub(crate) fn page_capacity(&self) -> Result<u64> {
         let page_size = u64::from(self.page_size);
         if self.read_only && self.concurrency_mode.is_multi_process_writable() {
@@ -2560,6 +2675,7 @@ impl TransactionalMemory {
                 state.header.recovery_required = false;
                 self.write_header(&state.header, &header_lock)?;
                 self.storage.flush()?;
+                state.on_disk_recovery_required = false;
             }
         }
 

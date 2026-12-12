@@ -3,13 +3,11 @@ use crate::error::{LockResultExt, TableError};
 use crate::sync::Mutex;
 use crate::tree_store::btree::{PagePath, UntypedBtreeMut, btree_stats};
 use crate::tree_store::btree_base::BtreeHeader;
-use crate::tree_store::multimap_btree::{
-    finalize_tree_and_subtree_checksums, verify_tree_and_subtree_checksums,
-};
+use crate::tree_store::multimap_btree::finalize_tree_and_subtree_checksums;
 use crate::tree_store::{
     Btree, BtreeCursorRange, BtreeMut, InternalTableDefinition, PageAllocator, PageHint,
-    PageNumber, PageNumberHashMap, PageNumberHashSet, PageResolver, PageTracker, RawBtree,
-    TableType, multimap_btree_stats,
+    PageNumber, PageNumberHashMap, PageNumberHashSet, PageResolver, PageTracker, TableType,
+    multimap_btree_stats,
 };
 use crate::types::{Key, Value};
 use crate::{DatabaseStats, Result};
@@ -72,6 +70,7 @@ impl Iterator for TableNameIter {
 
 pub(crate) struct TableTree {
     tree: Btree<&'static str, InternalTableDefinition>,
+    #[cfg(debug_assertions)]
     mem: PageResolver,
 }
 
@@ -84,72 +83,13 @@ impl TableTree {
     ) -> Result<Self> {
         Ok(Self {
             tree: Btree::new(master_root, page_hint, guard, mem.clone())?,
+            #[cfg(debug_assertions)]
             mem,
         })
     }
 
     pub(crate) fn transaction_guard(&self) -> &Arc<TransactionGuard> {
         self.tree.transaction_guard()
-    }
-
-    pub(crate) fn verify_checksums(&self) -> Result<bool> {
-        if !self.tree.verify_checksum()? {
-            return Ok(false);
-        }
-
-        for entry in self.tree.range::<RangeFull, &str>(&(..))? {
-            let entry = entry?;
-            let definition = entry.value();
-            match definition {
-                InternalTableDefinition::Normal {
-                    table_root,
-                    fixed_key_size,
-                    fixed_value_size,
-                    ..
-                } => {
-                    if let Some(header) = table_root
-                        && !RawBtree::new(
-                            Some(header),
-                            fixed_key_size,
-                            fixed_value_size,
-                            self.mem.clone(),
-                            self.tree.hint(),
-                        )
-                        .verify_checksum()?
-                    {
-                        return Ok(false);
-                    }
-                }
-                InternalTableDefinition::Multimap {
-                    table_root,
-                    fixed_key_size,
-                    fixed_value_size,
-                    ..
-                } => {
-                    if !verify_tree_and_subtree_checksums(
-                        table_root,
-                        fixed_key_size,
-                        fixed_value_size,
-                        self.mem.clone(),
-                        self.tree.hint(),
-                    )? {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-
-        Ok(true)
-    }
-
-    // Counts the tables present, rather than returning the count stored in the tree's header
-    pub(crate) fn count_tables(&self) -> Result<u64> {
-        let mut count = 0;
-        for entry in self.tree.range::<RangeFull, &str>(&(..))? {
-            entry?;
-            count += 1;
-        }
-        Ok(count)
     }
 
     // root_page: the root of the master table
@@ -197,6 +137,7 @@ impl TableTree {
         )
     }
 
+    #[cfg(debug_assertions)]
     pub(crate) fn visit_all_pages<F>(&self, mut visitor: F) -> Result
     where
         F: FnMut(&PagePath) -> Result,

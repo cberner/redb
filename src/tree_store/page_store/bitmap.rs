@@ -151,6 +151,30 @@ impl BtreeBitmap {
         result
     }
 
+    // Builds a BtreeBitmap bottom-up from pre-populated leaf words (`0 = unset/free`,
+    // `1 = set/allocated`), padded to the height needed for `max_capacity`.
+    // Trailing padding bits `>= len` in `leaf_words` must be `1`.
+    pub(crate) fn from_leaf_words(len: u32, leaf_words: Vec<u64>, max_capacity: u32) -> Self {
+        let target_height = Self::height_for_capacity(max_capacity.max(len));
+        let mut heights = Vec::with_capacity(target_height);
+        heights.push(U64GroupedBitmap::from_words(len, leaf_words));
+        while heights.len() < target_height {
+            let child = heights.last().unwrap();
+            let parent_len = child.len().div_ceil(64);
+            let mut parent_words = vec![u64::MAX; U64GroupedBitmap::required_words(parent_len)];
+            for (i, &word) in child.data.iter().enumerate() {
+                if word != u64::MAX {
+                    parent_words[i / 64] &= !(1u64 << (i % 64));
+                }
+            }
+            heights.push(U64GroupedBitmap::from_words(parent_len, parent_words));
+        }
+        heights.reverse();
+        debug_assert!(heights[0].len() <= 64);
+
+        Self { heights }
+    }
+
     fn height_for_capacity(mut capacity: u32) -> usize {
         let mut height = 1;
         while capacity > 64 {
@@ -239,6 +263,21 @@ impl U64GroupedBitmap {
 
     pub fn new_full(len: u32, capacity: u32) -> Self {
         let data = vec![u64::MAX; Self::required_words(capacity)];
+        Self { len, data }
+    }
+
+    pub fn from_words(len: u32, data: Vec<u64>) -> Self {
+        debug_assert_eq!(data.len(), Self::required_words(len));
+        #[cfg(debug_assertions)]
+        {
+            let rem = len % 64;
+            if rem != 0
+                && let Some(&last) = data.last()
+            {
+                let padding_mask = u64::MAX << rem;
+                debug_assert_eq!(last & padding_mask, padding_mask);
+            }
+        }
         Self { len, data }
     }
 
@@ -543,5 +582,63 @@ mod test {
             allocator.alloc().unwrap();
         }
         assert!(allocator.alloc().is_none());
+    }
+
+    #[test]
+    fn from_leaf_words_matches_incremental() {
+        let mut rng = StdRng::seed_from_u64(0xB17A_F00D_1234_5678);
+        let cases = [
+            (0u32, 0u32),
+            (0, 100),
+            (0, 1_048_576),
+            (1, 1),
+            (1, 1_048_576),
+            (2, 64),
+            (63, 64),
+            (64, 64),
+            (65, 128),
+            (127, 1024),
+            (128, 1024),
+            (129, 4096),
+            (4095, 1_048_576),
+            (4096, 1_048_576),
+            (4097, 1_048_576),
+        ];
+
+        for (len, max_cap) in cases {
+            let word_count = len.div_ceil(64) as usize;
+            for pattern in 0..4 {
+                let mut words = alloc::vec![u64::MAX; word_count];
+                let mut reference = BtreeBitmap::new_padded(len, len, max_cap);
+                for bit in 0..len {
+                    let is_unset = match pattern {
+                        0 => false, // all set
+                        1 => true,  // all unset
+                        2 => bit % 3 == 0 || bit == len - 1,
+                        _ => rng.random_bool(0.35),
+                    };
+                    if is_unset {
+                        reference.clear(bit);
+                        words[(bit / 64) as usize] &= !(1u64 << (bit % 64));
+                    }
+                }
+
+                let mut bulk = BtreeBitmap::from_leaf_words(len, words, max_cap);
+                assert_eq!(
+                    bulk.to_vec(),
+                    reference.to_vec(),
+                    "len={len} max_cap={max_cap} pattern={pattern}"
+                );
+                assert_eq!(bulk.xxh3_hash(), reference.xxh3_hash());
+                assert_eq!(bulk.count_unset(), reference.count_unset());
+                assert_eq!(bulk.has_unset(), reference.has_unset());
+                assert_eq!(bulk.find_first_unset(), reference.find_first_unset());
+
+                for _ in 0..16 {
+                    assert_eq!(bulk.alloc(), reference.alloc());
+                }
+                assert_eq!(bulk.to_vec(), reference.to_vec());
+            }
+        }
     }
 }
