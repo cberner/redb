@@ -6,6 +6,7 @@ use crate::tree_store::page_store::base::PageHint;
 use crate::tree_store::page_store::lru_cache::LRUCache;
 use crate::{CacheStats, Result, StorageError};
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -763,6 +764,30 @@ impl PagedCachedFile {
         let mut buffer = vec![0; len];
         self.file.read(offset, &mut buffer)?;
         Ok(buffer)
+    }
+
+    // Reads directly from the underlying backend into a caller-supplied buffer, bypassing
+    // both the read cache and write buffer with no per-call allocation.
+    pub(super) fn read_direct_into(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.file.read(offset, out)
+    }
+
+    // Returns a committed page buffered in the write buffer (pending non-durable commit only).
+    pub(super) fn get_buffered_write(&self, offset: u64, len: usize) -> Result<Option<Arc<[u8]>>> {
+        if !self.committed_pages_buffered.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let lock = self.lock_stripe(self.write_buffer_stripe(offset))?;
+        if let Some(cached) = lock.get(offset) {
+            if cached.len() != len {
+                return Err(StorageError::Corrupted(format!(
+                    "Buffered page length {} does not match expected length {len}",
+                    cached.len()
+                )));
+            }
+            return Ok(Some(cached.clone()));
+        }
+        Ok(None)
     }
 
     // Like `read_direct`, but writes directly into an `Arc<[u8]>` instead of a

@@ -37,12 +37,16 @@ impl TypeClassification {
     }
 
     fn from_byte(value: u8) -> Self {
+        Self::try_from_byte(value).unwrap()
+    }
+
+    fn try_from_byte(value: u8) -> Option<Self> {
         match value {
-            1 => TypeClassification::Internal,
-            2 => TypeClassification::UserDefined,
-            3 => TypeClassification::Internal2,
-            4 => TypeClassification::Internal3,
-            _ => unreachable!(),
+            1 => Some(TypeClassification::Internal),
+            2 => Some(TypeClassification::UserDefined),
+            3 => Some(TypeClassification::Internal2),
+            4 => Some(TypeClassification::Internal3),
+            _ => None,
         }
     }
 }
@@ -111,6 +115,18 @@ impl TypeName {
             name,
             legacy_classification: None,
         }
+    }
+
+    pub(crate) fn try_from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&tag, rest) = bytes.split_first()?;
+        let classification = TypeClassification::try_from_byte(tag)?;
+        let name = core::str::from_utf8(rest).ok()?.to_string();
+
+        Some(Self {
+            classification,
+            name,
+            legacy_classification: None,
+        })
     }
 
     pub fn name(&self) -> &str {

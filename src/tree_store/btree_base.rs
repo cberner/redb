@@ -163,6 +163,111 @@ pub(super) fn branch_checksum<T: Page>(
     }
 }
 
+// Panic-free slice-based leaf checksum verification for recovery.
+pub(super) fn verify_leaf_checksum(
+    bytes: &[u8],
+    expected: Checksum,
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+) -> bool {
+    let Some(end) = checked_leaf_checksum_end(bytes, fixed_key_size, fixed_value_size) else {
+        return false;
+    };
+    end <= bytes.len() && xxh3_checksum(&bytes[..end]) == expected
+}
+
+fn checked_leaf_checksum_end(
+    bytes: &[u8],
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+) -> Option<usize> {
+    if bytes.len() < 4 || bytes[0] != LEAF {
+        return None;
+    }
+    let num_pairs = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+    let last_pair = num_pairs.checked_sub(1)?;
+    if let Some(fixed_val) = fixed_value_size {
+        let keys_end = if let Some(fixed_key) = fixed_key_size {
+            let key_section_start = 4usize;
+            key_section_start.checked_add(fixed_key.checked_mul(num_pairs)?)?
+        } else {
+            let offset = 4usize.checked_add(size_of::<u32>().checked_mul(last_pair)?)?;
+            let raw = bytes.get(offset..offset.checked_add(size_of::<u32>())?)?;
+            u32::from_le_bytes(raw.try_into().unwrap()) as usize
+        };
+        keys_end.checked_add(fixed_val.checked_mul(num_pairs)?)
+    } else {
+        let mut offset = 4usize.checked_add(size_of::<u32>().checked_mul(last_pair)?)?;
+        if fixed_key_size.is_none() {
+            offset = offset.checked_add(size_of::<u32>().checked_mul(num_pairs)?)?;
+        }
+        let raw = bytes.get(offset..offset.checked_add(size_of::<u32>())?)?;
+        Some(u32::from_le_bytes(raw.try_into().unwrap()) as usize)
+    }
+}
+
+// Panic-free slice-based branch checksum verification for recovery.
+pub(super) fn verify_branch_checksum(
+    bytes: &[u8],
+    expected: Checksum,
+    fixed_key_size: Option<usize>,
+) -> bool {
+    let Some((end, children_end)) = checked_branch_checksum_end(bytes, fixed_key_size) else {
+        return false;
+    };
+    children_end <= bytes.len() && end <= bytes.len() && xxh3_checksum(&bytes[..end]) == expected
+}
+
+fn checked_branch_checksum_end(
+    bytes: &[u8],
+    fixed_key_size: Option<usize>,
+) -> Option<(usize, usize)> {
+    if bytes.len() < 8 || bytes[0] != BRANCH {
+        return None;
+    }
+    let num_keys = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+    let last_key = num_keys.checked_sub(1)?;
+    let num_children = num_keys.checked_add(1)?;
+    let children_bytes =
+        (PageNumber::serialized_size() + size_of::<Checksum>()).checked_mul(num_children)?;
+    let children_end = 8usize.checked_add(children_bytes)?;
+    let end = if let Some(fixed_key) = fixed_key_size {
+        children_end.checked_add(fixed_key.checked_mul(num_keys)?)?
+    } else {
+        let offset = children_end.checked_add(size_of::<u32>().checked_mul(last_key)?)?;
+        let raw = bytes.get(offset..offset.checked_add(size_of::<u32>())?)?;
+        u32::from_le_bytes(raw.try_into().unwrap()) as usize
+    };
+    Some((end, children_end))
+}
+
+// Iterates `(child_page, child_checksum)` from a branch page whose layout and checksum have
+// already been verified by `verify_branch_checksum`.
+pub(super) fn branch_children_from_bytes(
+    bytes: &[u8],
+) -> impl ExactSizeIterator<Item = (PageNumber, Checksum)> + '_ {
+    debug_assert_eq!(bytes[0], BRANCH);
+    let num_keys = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+    let num_children = num_keys + 1;
+    let checksums_start = 8;
+    let pages_start = checksums_start + size_of::<Checksum>() * num_children;
+    (0..num_children).map(move |i| {
+        let c_off = checksums_start + size_of::<Checksum>() * i;
+        let checksum = Checksum::from_le_bytes(
+            bytes[c_off..(c_off + size_of::<Checksum>())]
+                .try_into()
+                .unwrap(),
+        );
+        let p_off = pages_start + PageNumber::serialized_size() * i;
+        let page = PageNumber::from_le_bytes(
+            bytes[p_off..(p_off + PageNumber::serialized_size())]
+                .try_into()
+                .unwrap(),
+        );
+        (page, checksum)
+    })
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct BtreeHeader {
     pub(crate) root: PageNumber,
@@ -710,6 +815,76 @@ impl<'a> LeafAccessor<'a> {
     pub(crate) fn entry(&self, n: usize) -> Option<EntryAccessor<'a>> {
         let key = &self.page[self.key_start(n)?..self.key_end(n)?];
         let value = &self.page[self.value_start(n)?..self.value_end(n)?];
+        Some(EntryAccessor::new(key, value))
+    }
+
+    fn checked_key_section_start(&self) -> Option<usize> {
+        let mut offset = 4usize;
+        if self.fixed_key_size.is_none() {
+            offset = offset.checked_add(size_of::<u32>().checked_mul(self.num_pairs)?)?;
+        }
+        if self.fixed_value_size.is_none() {
+            offset = offset.checked_add(size_of::<u32>().checked_mul(self.num_pairs)?)?;
+        }
+        Some(offset)
+    }
+
+    fn checked_key_end(&self, n: usize) -> Option<usize> {
+        if n >= self.num_pairs {
+            return None;
+        }
+        if let Some(fixed) = self.fixed_key_size {
+            let start = self.checked_key_section_start()?;
+            return start.checked_add(fixed.checked_mul(n.checked_add(1)?)?);
+        }
+        let offset = 4usize.checked_add(size_of::<u32>().checked_mul(n)?)?;
+        let raw = self
+            .page
+            .get(offset..offset.checked_add(size_of::<u32>())?)?;
+        Some(u32::from_le_bytes(raw.try_into().unwrap()) as usize)
+    }
+
+    fn checked_key_start(&self, n: usize) -> Option<usize> {
+        if n == 0 {
+            self.checked_key_section_start()
+        } else {
+            self.checked_key_end(n - 1)
+        }
+    }
+
+    fn checked_value_end(&self, n: usize) -> Option<usize> {
+        if n >= self.num_pairs {
+            return None;
+        }
+        if let Some(fixed) = self.fixed_value_size {
+            let keys_end = self.checked_key_end(self.num_pairs.checked_sub(1)?)?;
+            return keys_end.checked_add(fixed.checked_mul(n.checked_add(1)?)?);
+        }
+        let mut offset = 4usize.checked_add(size_of::<u32>().checked_mul(n)?)?;
+        if self.fixed_key_size.is_none() {
+            offset = offset.checked_add(size_of::<u32>().checked_mul(self.num_pairs)?)?;
+        }
+        let raw = self
+            .page
+            .get(offset..offset.checked_add(size_of::<u32>())?)?;
+        Some(u32::from_le_bytes(raw.try_into().unwrap()) as usize)
+    }
+
+    fn checked_value_start(&self, n: usize) -> Option<usize> {
+        if n == 0 {
+            self.checked_key_end(self.num_pairs.checked_sub(1)?)
+        } else {
+            self.checked_value_end(n - 1)
+        }
+    }
+
+    pub(crate) fn checked_entry(&self, n: usize) -> Option<EntryAccessor<'a>> {
+        let key_start = self.checked_key_start(n)?;
+        let key_end = self.checked_key_end(n)?;
+        let key = self.page.get(key_start..key_end)?;
+        let value_start = self.checked_value_start(n)?;
+        let value_end = self.checked_value_end(n)?;
+        let value = self.page.get(value_start..value_end)?;
         Some(EntryAccessor::new(key, value))
     }
 

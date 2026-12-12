@@ -8,6 +8,7 @@ mod btree_pack;
 mod extract_if;
 mod multimap_btree;
 pub(crate) mod page_store;
+pub(crate) mod recovery;
 mod table_tree;
 mod table_tree_base;
 
