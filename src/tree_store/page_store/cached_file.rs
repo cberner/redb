@@ -795,7 +795,7 @@ impl PagedCachedFile {
         self.reads_total.fetch_add(1, Ordering::AcqRel);
 
         // A write transaction's own dirty pages are in the write buffer, so look there first.
-        if matches!(hint, PageHint::None) {
+        if matches!(hint, PageHint::None | PageHint::NoReuse) {
             let lock = self.lock_stripe(self.write_buffer_stripe(offset))?;
             if let Some(cached) = lock.get(offset) {
                 #[cfg(feature = "cache_metrics")]
@@ -851,6 +851,9 @@ impl PagedCachedFile {
         }
 
         let buffer = self.read_direct_into_arc(offset, len)?;
+        if matches!(hint, PageHint::NoReuse) {
+            return Ok(buffer);
+        }
 
         // Pages a non-durable commit left in the write buffer would otherwise hold up to half the
         // cache until the next durable commit. They can always be written out, so reclaim their
@@ -1408,6 +1411,23 @@ mod test {
         cached_file.resize(256).unwrap();
         assert_eq!(cached_file.read_cache_bytes.load(Ordering::Acquire), 128);
         assert_eq!(cached_file.raw_file_len().unwrap(), 256);
+    }
+
+    #[test]
+    fn no_reuse_read_skips_only_the_read_cache_insert() {
+        let backend = InMemoryBackend::new();
+        backend.set_len(1024).unwrap();
+        let cached_file = PagedCachedFile::new(Box::new(backend), 128, 4096);
+
+        cached_file.read(0, 128, PageHint::NoReuse).unwrap();
+        assert_eq!(cached_file.read_cache_bytes.load(Ordering::Acquire), 0);
+
+        // A buffered page is newer than the file's copy, so it must still be the one returned
+        let mut page = cached_file.write(0, 128, true).unwrap();
+        page.mem_mut().fill(0xAA);
+        drop(page);
+        let read = cached_file.read(0, 128, PageHint::NoReuse).unwrap();
+        assert_eq!(*read, [0xAA; 128]);
     }
 
     #[test]

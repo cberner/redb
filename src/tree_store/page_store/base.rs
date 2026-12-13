@@ -259,6 +259,9 @@ pub(crate) enum PageHint {
     // Not dirtied by the in-progress write transaction. May still be in the write buffer, if a
     // non-durable commit left committed pages there.
     Clean,
+    // Not read again, as in a walk of the whole file. Found as None finds it, but a page read
+    // from the file is not added to the read cache, where it would evict pages that are reused.
+    NoReuse,
 }
 
 enum PageTrackerPolicy {
