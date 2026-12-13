@@ -610,12 +610,24 @@ impl PagedCachedFile {
     }
 
     fn flush_write_buffer(&self) -> Result {
+        // Each stripe holds pages scattered across the whole file, and file systems take a large
+        // batch of writes faster in file order. No page is buffered or modified during a flush,
+        // so the pages written here are the ones removed from the buffer below.
+        let mut pages = vec![];
+        for stripe in &self.write_buffer {
+            let write_buffer = self.lock_stripe(stripe)?;
+            for (offset, buffer) in write_buffer.cache.iter() {
+                pages.push((*offset, buffer.as_ref().unwrap().clone()));
+            }
+        }
+        pages.sort_unstable_by_key(|(offset, _)| *offset);
+        for (offset, buffer) in pages {
+            self.file.write(offset, &buffer)?;
+        }
+
         for stripe in &self.write_buffer {
             let mut write_buffer = self.lock_stripe(stripe)?;
 
-            for (offset, buffer) in write_buffer.cache.iter() {
-                self.file.write(*offset, buffer.as_ref().unwrap())?;
-            }
             // Transfer flushed pages into the read cache so they are available
             // for subsequent reads without a file I/O.  The write buffer is being
             // drained, so the total check only considers the read cache size.
@@ -1534,6 +1546,61 @@ mod test {
             &*cached_file.read(0, 128, PageHint::Clean).unwrap(),
             [0xAB; 128].as_slice()
         );
+    }
+
+    #[derive(Debug)]
+    struct RecordingBackend {
+        inner: InMemoryBackend,
+        offsets: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    impl StorageBackend for RecordingBackend {
+        fn len(&self) -> Result<u64, BackendError> {
+            self.inner.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+            self.inner.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
+            self.inner.set_len(len)
+        }
+
+        fn sync_data(&self) -> Result<(), BackendError> {
+            self.inner.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+            self.offsets.lock().unwrap().push(offset);
+            self.inner.write(offset, data)
+        }
+    }
+
+    // A flush must write the buffered pages in file order, whichever stripes hold them and
+    // whatever order they were buffered in
+    #[test]
+    fn flush_writes_pages_in_file_order() {
+        let inner = InMemoryBackend::new();
+        inner.set_len(1000 * 128).unwrap();
+        let offsets = Arc::new(std::sync::Mutex::new(vec![]));
+        let backend = RecordingBackend {
+            inner,
+            offsets: offsets.clone(),
+        };
+        // Large enough that nothing is written before the flush
+        let cached_file = PagedCachedFile::new(Box::new(backend), 128, 1024 * 1024);
+
+        // 7 is coprime to the page count, so this visits every page, out of order
+        for i in 0..1000 {
+            let offset = (i * 7 + 3) % 1000 * 128;
+            drop(cached_file.write(offset, 128, true).unwrap());
+        }
+        assert!(offsets.lock().unwrap().is_empty());
+
+        cached_file.flush().unwrap();
+        let expected: Vec<u64> = (0..1000).map(|page| page * 128).collect();
+        assert_eq!(*offsets.lock().unwrap(), expected);
     }
 
     // discard_write_buffer() must drop buffered pages, so reads fall through to the file
