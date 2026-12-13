@@ -940,7 +940,7 @@ impl Database {
         let resolver = PageResolver::new(mem.clone());
         let table_tree = TableTree::new(
             data_root,
-            PageHint::None,
+            PageHint::NoReuse,
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
@@ -949,7 +949,7 @@ impl Database {
         }
         let system_table_tree = TableTree::new(
             system_root,
-            PageHint::None,
+            PageHint::NoReuse,
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
@@ -962,7 +962,7 @@ impl Database {
         for user_root in Self::persistent_savepoint_roots(&system_table_tree, resolver.clone())? {
             let saved_tree = TableTree::new(
                 user_root,
-                PageHint::None,
+                PageHint::NoReuse,
                 Arc::new(TransactionGuard::untracked()),
                 resolver.clone(),
             )?;
@@ -1695,7 +1695,7 @@ impl Database {
             let untracked = Arc::new(TransactionGuard::untracked());
             let tables = TableTree::new(
                 root,
-                PageHint::None,
+                PageHint::NoReuse,
                 untracked,
                 PageResolver::new(mem.clone()),
             )?;
@@ -1715,7 +1715,7 @@ impl Database {
             let untracked = Arc::new(TransactionGuard::untracked());
             let system_tables = TableTree::new(
                 root,
-                PageHint::None,
+                PageHint::NoReuse,
                 untracked,
                 PageResolver::new(mem.clone()),
             )?;
