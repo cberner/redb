@@ -917,6 +917,48 @@ impl<K: Key + 'static, V: Value + 'static> ReplaceValue<V> for BtreeMut<K, V> {
     }
 }
 
+// The subtrees whose checksums have verified, so that a tree which shares them with one walked
+// earlier, as the tree of a persistent savepoint does, need not walk them again. Holds at most
+// `capacity` of them, and keeps the tallest, since finding one of them again saves the most
+pub(crate) struct VerifiedSubtrees {
+    capacity: usize,
+    // The checksum and the height of each subtree, by its root
+    subtrees: PageNumberHashMap<(Checksum, usize)>,
+    // The roots of the same subtrees: those of height `h` are at index `h - 1`
+    by_height: [Vec<PageNumber>; MAX_BTREE_DEPTH],
+}
+
+impl VerifiedSubtrees {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            subtrees: PageNumberHashMap::default(),
+            by_height: [const { Vec::new() }; MAX_BTREE_DEPTH],
+        }
+    }
+
+    // `height` is at least 1, and at most `MAX_BTREE_DEPTH`
+    fn insert(&mut self, root: PageNumber, checksum: Checksum, height: usize) {
+        if self.subtrees.len() >= self.capacity {
+            // Makes room by dropping a subtree that is not as tall, if there is one
+            let shorter = &mut self.by_height[..height - 1];
+            let Some(evicted) = shorter.iter_mut().find_map(Vec::pop) else {
+                return;
+            };
+            self.subtrees.remove(&evicted);
+        }
+        self.subtrees.insert(root, (checksum, height));
+        self.by_height[height - 1].push(root);
+    }
+}
+
+impl Default for VerifiedSubtrees {
+    // Remembers nothing
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
+}
+
 pub(crate) struct RawBtree {
     mem: PageResolver,
     root: Option<BtreeHeader>,
@@ -960,69 +1002,92 @@ impl RawBtree {
         Ok(self.root.map_or(0, |x| x.length))
     }
 
-    pub(crate) fn verify_checksum(&self) -> Result<bool> {
+    pub(crate) fn verify_checksum(&self, verified: &mut VerifiedSubtrees) -> Result<bool> {
         if let Some(header) = self.root {
             let mut visited = Vec::new();
             let mut budget = self.mem.page_capacity()?;
-            self.verify_checksum_helper(header.root, header.checksum, &mut visited, &mut budget)
+            let height = self.verify_checksum_helper(
+                header.root,
+                header.checksum,
+                &mut visited,
+                &mut budget,
+                verified,
+            )?;
+            Ok(height.is_some())
         } else {
             Ok(true)
         }
     }
 
-    // `visited` is the current path, which catches cycles. `budget` caps the visits at the page
-    // count, since a tree with shared pages could otherwise take exponential time to walk
+    // Returns the height of the subtree, or None if it does not verify. `visited` is the current
+    // path, which catches cycles. `budget` caps the visits at the page count, since a tree with
+    // shared pages could otherwise take exponential time to walk
     fn verify_checksum_helper(
         &self,
         page_number: PageNumber,
         expected_checksum: Checksum,
         visited: &mut Vec<PageNumber>,
         budget: &mut u64,
-    ) -> Result<bool> {
+        verified: &mut VerifiedSubtrees,
+    ) -> Result<Option<usize>> {
         if visited.len() >= MAX_BTREE_DEPTH || visited.contains(&page_number) || *budget == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         *budget -= 1;
+        if let Some(&(checksum, height)) = verified.subtrees.get(&page_number)
+            && checksum == expected_checksum
+        {
+            // The subtree may be deeper in this tree than in the one it was verified in
+            return Ok((visited.len() + height <= MAX_BTREE_DEPTH).then_some(height));
+        }
         visited.push(page_number);
 
         let page = self.mem.get_page(page_number, self.hint)?;
         let node_mem = page.memory();
-        let result = Ok(match node_mem[0] {
+        let height = match node_mem[0] {
             LEAF => {
                 if let Ok(computed) =
                     leaf_checksum(&page, self.fixed_key_size, self.fixed_value_size)
+                    && expected_checksum == computed
                 {
-                    expected_checksum == computed
+                    Some(1)
                 } else {
-                    false
+                    None
                 }
             }
             BRANCH => {
                 if let Ok(computed) = branch_checksum(&page, self.fixed_key_size) {
                     if expected_checksum != computed {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 } else {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let accessor = BranchAccessor::new(&page, self.fixed_key_size);
+                let mut height = 1;
                 for i in 0..accessor.count_children() {
-                    if !self.verify_checksum_helper(
+                    let Some(child_height) = self.verify_checksum_helper(
                         accessor.child_page(i).unwrap(),
                         accessor.child_checksum(i).unwrap(),
                         visited,
                         budget,
-                    )? {
-                        return Ok(false);
-                    }
+                        verified,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    height = max(height, child_height + 1);
                 }
-                true
+                Some(height)
             }
-            _ => false,
-        });
+            _ => None,
+        };
 
         visited.pop();
-        result
+        if let Some(height) = height {
+            verified.insert(page_number, expected_checksum, height);
+        }
+        Ok(height)
     }
 }
 
@@ -1078,7 +1143,7 @@ impl<K: Key, V: Value> Btree<K, V> {
         self.root
     }
 
-    pub(crate) fn verify_checksum(&self) -> Result<bool> {
+    pub(crate) fn verify_checksum(&self, verified: &mut VerifiedSubtrees) -> Result<bool> {
         RawBtree::new(
             self.get_root(),
             K::fixed_width(),
@@ -1086,7 +1151,7 @@ impl<K: Key, V: Value> Btree<K, V> {
             self.mem.clone(),
             self.hint,
         )
-        .verify_checksum()
+        .verify_checksum(verified)
     }
 
     pub(crate) fn visit_all_pages<F>(&self, visitor: F) -> Result
@@ -1575,7 +1640,7 @@ mod tests {
             UntypedBtree::new(Some(header), resolver, PageHint::None, Some(8), Some(8));
 
         // Test RawBtree verify_checksum cycle detection: should return Ok(false) due to cycle
-        let verify_res = raw_btree.verify_checksum();
+        let verify_res = raw_btree.verify_checksum(&mut VerifiedSubtrees::default());
         assert!(verify_res.is_ok());
         assert!(!verify_res.unwrap());
 
@@ -1649,7 +1714,116 @@ mod tests {
             length: 1 << levels,
         };
         let raw_btree = RawBtree::new(Some(header), Some(8), Some(8), resolver, PageHint::None);
-        assert!(!raw_btree.verify_checksum().unwrap());
+        assert!(
+            !raw_btree
+                .verify_checksum(&mut VerifiedSubtrees::default())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn verify_checksum_does_not_walk_a_verified_subtree() {
+        use crate::tree_store::btree_base::{RawBranchBuilder, RawLeafBuilder};
+        use crate::tree_store::{
+            AllocationPolicy, InMemoryBackend, PAGE_SIZE, TransactionalMemory,
+        };
+
+        let (mem, _writer_lock) = TransactionalMemory::new(
+            Box::new(InMemoryBackend::new()),
+            true,
+            PAGE_SIZE,
+            None,
+            0,
+            false,
+            crate::db::ConcurrencyMode::ExclusiveWriter,
+        )
+        .unwrap();
+        mem.reset_allocator_state().unwrap();
+        let mem = Arc::new(mem);
+        let page_allocator = PageAllocator::new(mem.clone(), AllocationPolicy::Default);
+        let allocated_pages = PageTracker::new_tracking();
+
+        let leaves = [b"key12345", b"key22345"].map(|key| {
+            let mut leaf = page_allocator
+                .allocate(PAGE_SIZE, &allocated_pages)
+                .unwrap();
+            let mut builder = RawLeafBuilder::new(leaf.memory_mut(), 1, Some(8), Some(8), 8);
+            builder.append(key, b"value123");
+            drop(builder);
+            (
+                leaf.get_page_number(),
+                leaf_checksum(&leaf, Some(8), Some(8)).unwrap(),
+            )
+        });
+        let mut branch = page_allocator
+            .allocate(PAGE_SIZE, &allocated_pages)
+            .unwrap();
+        {
+            let mut builder = RawBranchBuilder::new(branch.memory_mut(), 1, Some(8));
+            builder.write_first_page(leaves[0].0, leaves[0].1);
+            builder.write_nth_key(b"key12345", leaves[1].0, leaves[1].1, 0);
+        }
+        let header = BtreeHeader {
+            root: branch.get_page_number(),
+            checksum: branch_checksum(&branch, Some(8)).unwrap(),
+            length: 2,
+        };
+        drop(branch);
+
+        let resolver = PageResolver::new(mem);
+        let raw_btree = RawBtree::new(Some(header), Some(8), Some(8), resolver, PageHint::None);
+        let mut verified = VerifiedSubtrees::with_capacity(100);
+        assert!(raw_btree.verify_checksum(&mut verified).unwrap());
+        assert_eq!(verified.subtrees[&header.root], (header.checksum, 2));
+
+        // A subtree that is found again counts with its whole height against the depth limit
+        for (height, verifies) in [(MAX_BTREE_DEPTH - 1, true), (MAX_BTREE_DEPTH, false)] {
+            let mut deep = VerifiedSubtrees::with_capacity(100);
+            deep.insert(leaves[0].0, leaves[0].1, height);
+            assert_eq!(raw_btree.verify_checksum(&mut deep).unwrap(), verifies);
+        }
+
+        // The walk now ends at the root, so it does not see that a leaf has changed
+        let mut leaf = page_allocator.get_page_mut(leaves[0].0).unwrap();
+        let value = leaf
+            .memory()
+            .windows(8)
+            .position(|bytes| bytes == b"value123");
+        leaf.memory_mut()[value.unwrap()] ^= 1;
+        drop(leaf);
+        assert!(raw_btree.verify_checksum(&mut verified).unwrap());
+        assert!(
+            !raw_btree
+                .verify_checksum(&mut VerifiedSubtrees::default())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn verified_subtrees_keep_the_tallest() {
+        fn held(verified: &VerifiedSubtrees) -> Vec<(usize, u32)> {
+            let mut held = vec![];
+            for (index, roots) in verified.by_height.iter().enumerate() {
+                for root in roots {
+                    assert_eq!(verified.subtrees[root], (0, index + 1));
+                    held.push((index + 1, root.page_index));
+                }
+            }
+            assert_eq!(held.len(), verified.subtrees.len());
+            held.sort_unstable();
+            held
+        }
+
+        let mut verified = VerifiedSubtrees::with_capacity(3);
+        for (page, height) in [(1, 1), (2, 3), (3, 2), (4, 3), (5, 1), (6, 2)] {
+            verified.insert(PageNumber::new(0, page, 0), 0, height);
+        }
+        // Page 1 made way for page 4. Pages 5 and 6 are no taller than the lowest that is held
+        assert_eq!(held(&verified), [(2, 3), (3, 2), (3, 4)]);
+
+        let mut verified = VerifiedSubtrees::default();
+        verified.insert(PageNumber::new(0, 1, 0), 0, 1);
+        assert!(held(&verified).is_empty());
     }
 
     // A page that two parents share verifies, since each records the checksum the page has. A
