@@ -11,7 +11,7 @@ pub(crate) mod page_store;
 mod table_tree;
 mod table_tree_base;
 
-pub(crate) use btree::{Btree, BtreeMut, BtreeStats, RawBtree};
+pub(crate) use btree::{Btree, BtreeMut, BtreeStats, RawBtree, VerifiedSubtrees};
 pub(crate) use btree_base::BtreeHeader;
 pub use btree_base::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace};
 pub(crate) use btree_base::{
