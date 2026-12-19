@@ -5,7 +5,7 @@ use crate::tree_store::ReadOnlyBackend;
 use crate::tree_store::{
     AllocationPolicy, BtreeHeader, HeaderGuard, InternalTableDefinition, PAGE_SIZE, PageHint,
     PageNumber, PageResolver, SerializedSavepoint, ShrinkPolicy, TableTree, TableType,
-    TransactionalMemory, WriterLock,
+    TransactionalMemory, VerifiedSubtrees, WriterLock,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -180,6 +180,9 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
 
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) const FULL_RANGE: (Bound<u64>, Bound<u64>) = (Bound::Unbounded, Bound::Unbounded);
+
+// The most subtrees that a verification of the checksums remembers: about 1 MiB of them
+const MAX_VERIFIED_SUBTREES: usize = 10_000;
 
 #[cfg_attr(not(any(windows, unix, target_os = "wasi")), allow(dead_code))]
 const LOCK_BASE: u64 = 1 << 62;
@@ -780,7 +783,7 @@ impl ReadOnlyDatabase {
             Arc::new(guard),
             PageResolver::new(mem.clone()),
         )?;
-        if !tables.verify_checksums()? {
+        if !tables.verify_checksums(&mut VerifiedSubtrees::default())? {
             return Err(StorageError::Corrupted(
                 "Committed trees are corrupted".to_string(),
             ));
@@ -938,13 +941,16 @@ impl Database {
         system_root: Option<BtreeHeader>,
     ) -> Result<bool> {
         let resolver = PageResolver::new(mem.clone());
+        // Shared by the trees, since a savepoint's tree is mostly pages of the data tree, or of
+        // another savepoint's tree
+        let mut verified = VerifiedSubtrees::with_capacity(MAX_VERIFIED_SUBTREES);
         let table_tree = TableTree::new(
             data_root,
             PageHint::NoReuse,
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
-        if !table_tree.verify_checksums()? {
+        if !table_tree.verify_checksums(&mut verified)? {
             return Ok(false);
         }
         let system_table_tree = TableTree::new(
@@ -953,7 +959,7 @@ impl Database {
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
-        if !system_table_tree.verify_checksums()? {
+        if !system_table_tree.verify_checksums(&mut verified)? {
             return Ok(false);
         }
         // A persistent savepoint keeps the pages of the user tree it saved, and restoring it makes
@@ -966,7 +972,7 @@ impl Database {
                 Arc::new(TransactionGuard::untracked()),
                 resolver.clone(),
             )?;
-            if !saved_tree.verify_checksums()? {
+            if !saved_tree.verify_checksums(&mut verified)? {
                 return Ok(false);
             }
         }

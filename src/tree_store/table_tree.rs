@@ -9,7 +9,7 @@ use crate::tree_store::multimap_btree::{
 use crate::tree_store::{
     Btree, BtreeCursorRange, BtreeMut, InternalTableDefinition, PageAllocator, PageHint,
     PageNumber, PageNumberHashMap, PageNumberHashSet, PageResolver, PageTracker, RawBtree,
-    TableType, multimap_btree_stats,
+    TableType, VerifiedSubtrees, multimap_btree_stats,
 };
 use crate::types::{Key, Value};
 use crate::{DatabaseStats, Result};
@@ -92,8 +92,8 @@ impl TableTree {
         self.tree.transaction_guard()
     }
 
-    pub(crate) fn verify_checksums(&self) -> Result<bool> {
-        if !self.tree.verify_checksum()? {
+    pub(crate) fn verify_checksums(&self, verified: &mut VerifiedSubtrees) -> Result<bool> {
+        if !self.tree.verify_checksum(verified)? {
             return Ok(false);
         }
 
@@ -115,7 +115,7 @@ impl TableTree {
                             self.mem.clone(),
                             self.tree.hint(),
                         )
-                        .verify_checksum()?
+                        .verify_checksum(verified)?
                     {
                         return Ok(false);
                     }
@@ -132,6 +132,7 @@ impl TableTree {
                         fixed_value_size,
                         self.mem.clone(),
                         self.tree.hint(),
+                        verified,
                     )? {
                         return Ok(false);
                     }

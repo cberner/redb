@@ -2547,8 +2547,8 @@ mod tests {
 
     mod insert_tests {
         use super::*;
-        use crate::tree_store::RawBtree;
         use crate::tree_store::btree::UntypedBtreeMut;
+        use crate::tree_store::{RawBtree, VerifiedSubtrees};
 
         fn insert(cursor: &mut CursorMut<'_, '_, u64, u64>, key: u64, value: u64) -> bool {
             cursor
@@ -2617,7 +2617,10 @@ mod tests {
                 page_allocator.resolver(),
                 PageHint::None,
             );
-            assert!(raw.verify_checksum().unwrap());
+            assert!(
+                raw.verify_checksum(&mut VerifiedSubtrees::default())
+                    .unwrap()
+            );
         }
 
         #[test]

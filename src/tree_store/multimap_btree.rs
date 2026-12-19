@@ -8,7 +8,7 @@ use crate::tree_store::btree_pack::pack_tree;
 use crate::tree_store::multimap_btree::DynamicCollectionType::{Inline, SubtreeV2};
 use crate::tree_store::{
     AllPageNumbersBtreeIter, BtreeHeader, BtreeStats, Page, PageAllocator, PageHint, PageNumber,
-    PageNumberHashMap, PageResolver, PageTracker, RawBtree,
+    PageNumberHashMap, PageResolver, PageTracker, RawBtree, VerifiedSubtrees,
 };
 use crate::types::{Key, TypeName, Value};
 use crate::{Result, StorageError};
@@ -161,6 +161,7 @@ pub(super) fn verify_tree_and_subtree_checksums(
     value_size: Option<usize>,
     mem: PageResolver,
     hint: PageHint,
+    verified: &mut VerifiedSubtrees,
 ) -> Result<bool> {
     if let Some(header) = root {
         if !RawBtree::new(
@@ -170,7 +171,7 @@ pub(super) fn verify_tree_and_subtree_checksums(
             mem.clone(),
             hint,
         )
-        .verify_checksum()?
+        .verify_checksum(verified)?
         {
             return Ok(false);
         }
@@ -188,7 +189,7 @@ pub(super) fn verify_tree_and_subtree_checksums(
                     mem.clone(),
                     hint,
                 )
-                .verify_checksum()?
+                .verify_checksum(verified)?
                 {
                     return Ok(false);
                 }
