@@ -385,7 +385,7 @@ pub(super) struct PagedCachedFile {
     // no live read transaction can reference it.
     committed_pages_buffered: AtomicBool,
     max_cache_size: usize,
-    // Rotates the starting stripe for read-cache eviction
+    // Rotates the starting stripe for read-cache eviction and write-buffer reclaim
     next_eviction_stripe: AtomicUsize,
     #[cfg(feature = "cache_metrics")]
     reads_total: AtomicU64,
@@ -866,7 +866,8 @@ impl PagedCachedFile {
         if self.committed_pages_buffered.load(Ordering::Acquire) {
             let read_bytes = self.read_cache_bytes.load(Ordering::Acquire);
             let write_bytes = self.write_buffer_bytes.load(Ordering::Acquire);
-            if read_bytes + len + write_bytes > self.max_cache_size {
+            // The flag can outlive the buffered pages, and then each miss would search every stripe
+            if write_bytes > 0 && read_bytes + len + write_bytes > self.max_cache_size {
                 let _ = self.flush_buffered_pages(len);
             }
         }
@@ -1701,6 +1702,39 @@ mod test {
             "read cache starved at {} bytes by {} bytes of retained pages",
             cached_file.read_cache_bytes.load(Ordering::Acquire),
             cached_file.write_buffer_bytes.load(Ordering::Acquire)
+        );
+    }
+
+    // Once the pages retained by a non-durable commit have been written out, cache misses must not
+    // keep searching the empty write buffer for more to reclaim
+    #[test]
+    fn drained_write_buffer_is_not_reclaimed() {
+        let (backend, _writes) = CountingBackend::new(4096);
+        let cached_file = PagedCachedFile::new(Box::new(backend), 128, 256);
+
+        let mut page = cached_file.write(0, 128, true).unwrap();
+        page.mem_mut().fill(0x33);
+        drop(page);
+        cached_file.write_barrier();
+
+        // These misses exceed the budget, and so flush the retained page
+        for i in 1..8u64 {
+            cached_file.read(i * 128, 128, PageHint::Clean).unwrap();
+        }
+        assert_eq!(cached_file.write_buffer_bytes.load(Ordering::Acquire), 0);
+
+        // Every search of the write buffer advances next_eviction_stripe
+        let searches = cached_file.next_eviction_stripe.load(Ordering::Relaxed);
+        for i in 8..32u64 {
+            cached_file.read(i * 128, 128, PageHint::Clean).unwrap();
+        }
+        assert_eq!(
+            cached_file.next_eviction_stripe.load(Ordering::Relaxed),
+            searches
+        );
+        assert_eq!(
+            &*cached_file.read(0, 128, PageHint::Clean).unwrap(),
+            [0x33; 128].as_slice()
         );
     }
 
