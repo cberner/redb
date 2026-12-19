@@ -783,7 +783,8 @@ impl ReadOnlyDatabase {
             Arc::new(guard),
             PageResolver::new(mem.clone()),
         )?;
-        if !tables.verify_checksums(&mut VerifiedSubtrees::default())? {
+        // The visitor is a no-op, because this handle has no allocator state to rebuild
+        if !tables.verify_checksums(&mut VerifiedSubtrees::default(), &mut |_| {})? {
             return Err(StorageError::Corrupted(
                 "Committed trees are corrupted".to_string(),
             ));
@@ -926,19 +927,15 @@ impl Database {
         self.mem.clone()
     }
 
-    pub(crate) fn verify_primary_checksums(mem: Arc<TransactionalMemory>) -> Result<bool> {
-        let data_root = mem.get_data_root();
-        let system_root = mem.get_system_root();
-        Self::verify_checksums(mem, data_root, system_root)
-    }
-
     // Verifies the checksums reachable from the given data and system roots, and from the user
     // roots of the persistent savepoints recorded in the system tree, reading pages through `mem`
-    // (i.e. from disk if its cache was invalidated first).
+    // (i.e. from disk if its cache was invalidated first). Calls `visit` for each page in the
+    // data and system trees, but not for the pages in the savepoints' trees.
     fn verify_checksums(
         mem: Arc<TransactionalMemory>,
         data_root: Option<BtreeHeader>,
         system_root: Option<BtreeHeader>,
+        visit: &mut dyn FnMut(PageNumber),
     ) -> Result<bool> {
         let resolver = PageResolver::new(mem.clone());
         // Shared by the trees, since a savepoint's tree is mostly pages of the data tree, or of
@@ -950,7 +947,7 @@ impl Database {
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
-        if !table_tree.verify_checksums(&mut verified)? {
+        if !table_tree.verify_checksums(&mut verified, visit)? {
             return Ok(false);
         }
         let system_table_tree = TableTree::new(
@@ -959,7 +956,7 @@ impl Database {
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
-        if !system_table_tree.verify_checksums(&mut verified)? {
+        if !system_table_tree.verify_checksums(&mut verified, visit)? {
             return Ok(false);
         }
         // A persistent savepoint keeps the pages of the user tree it saved, and restoring it makes
@@ -972,7 +969,12 @@ impl Database {
                 Arc::new(TransactionGuard::untracked()),
                 resolver.clone(),
             )?;
-            if !saved_tree.verify_checksums(&mut verified)? {
+            // Don't call `visit` for the savepoint's pages, because it may be rebuilding the
+            // allocator state. Pages that are shared with the data tree were already visited
+            // above, and marking them a second time would fail. The other pages are in the
+            // freed-page tables, because the savepoint prevents them from being reclaimed, and
+            // rebuild_allocator_state() marks them from there.
+            if !saved_tree.verify_checksums(&mut verified, &mut |_| {})? {
                 return Ok(false);
             }
         }
@@ -1129,8 +1131,10 @@ impl Database {
         let (mut was_clean, peer_committed) = mem.clear_cache_and_reload()?;
         let allocator_hash = if peer_committed {
             // The peer's snapshot is in pages this handle has not verified; verify before decoding
-            // it, so that a corrupted file is reported rather than panicking
-            if Self::primary_verifies(&self.mem)? {
+            // it, so that a corrupted file is reported rather than panicking.
+            // The visitor is a no-op, because the allocator state is loaded from the snapshot.
+            // do_repair() below rebuilds it, and the two are compared.
+            if Self::primary_verifies(&self.mem, &mut |_| {})? {
                 match Self::get_allocator_state_table(&self.mem)? {
                     Some(tree) => {
                         self.mem.load_allocator_state(&tree)?;
@@ -1241,20 +1245,14 @@ impl Database {
     // falsely differ when the live state is ahead of durable (e.g. a durable commit's free-page
     // epilogue).
     fn repair_live_state(&mut self) -> Result<Option<bool>, DatabaseError> {
-        match Self::verify_primary_checksums(self.mem.clone()) {
-            Ok(true) => {
-                let live_allocator_hash = self.mem.allocator_hash();
-                let live_roots = [self.mem.get_data_root(), self.mem.get_system_root()];
-                match Self::rebuild_allocator_state(&self.mem, &|_| {}) {
-                    // Only a durable root can be rewritten from here, so a live root whose table
-                    // count was recomputed must be rolled back and repaired by the reload below
-                    Ok(roots) if roots != live_roots => Ok(None),
-                    Ok(_) => Ok(Some(live_allocator_hash == self.mem.allocator_hash())),
-                    Err(DatabaseError::Storage(StorageError::Corrupted(_))) => Ok(None),
-                    Err(err) => Err(err),
-                }
-            }
-            Ok(false) | Err(StorageError::Corrupted(_)) => Ok(None),
+        let live_allocator_hash = self.mem.allocator_hash();
+        let live_roots = [self.mem.get_data_root(), self.mem.get_system_root()];
+        match Self::rebuild_allocator_state(&self.mem) {
+            // Only a durable root can be rewritten from here, so a live root whose table
+            // count was recomputed must be rolled back and repaired by the reload below
+            Ok(Some(roots)) if roots != live_roots => Ok(None),
+            Ok(Some(_)) => Ok(Some(live_allocator_hash == self.mem.allocator_hash())),
+            Ok(None) | Err(StorageError::Corrupted(_)) => Ok(None),
             Err(err) => Err(err.into()),
         }
     }
@@ -1277,10 +1275,13 @@ impl Database {
         }
         let data_root = self.mem.get_durable_data_root();
         let system_root = self.mem.get_durable_system_root();
+        // The visitor is a no-op, because the allocator state tracks the live roots, and these
+        // are the durable roots
         Ok(Self::verify_checksums(
             self.mem.clone(),
             data_root,
             system_root,
+            &mut |_| {},
         )?)
     }
 
@@ -1625,8 +1626,13 @@ impl Database {
     // Whether the primary slot's trees verify. A Corrupted error counts as "they do not", so that
     // a torn slot carrying an invalid page number falls back to the secondary like any other bad
     // primary, rather than aborting the repair. Other errors (e.g. I/O) still propagate.
-    fn primary_verifies(mem: &Arc<TransactionalMemory>) -> Result<bool> {
-        match Self::verify_primary_checksums(mem.clone()) {
+    pub(crate) fn primary_verifies(
+        mem: &Arc<TransactionalMemory>,
+        visit: &mut dyn FnMut(PageNumber),
+    ) -> Result<bool> {
+        let data_root = mem.get_data_root();
+        let system_root = mem.get_system_root();
+        match Self::verify_checksums(mem.clone(), data_root, system_root, visit) {
             Ok(verified) => Ok(verified),
             Err(StorageError::Corrupted(_)) => Ok(false),
             Err(err) => Err(err),
@@ -1637,39 +1643,44 @@ impl Database {
         mem: &mut Arc<TransactionalMemory>, // Only &mut to ensure exclusivity
         repair_callback: &(dyn Fn(&mut RepairSession) + 'static),
     ) -> Result<[Option<BtreeHeader>; 2], DatabaseError> {
-        if !Self::primary_verifies(mem)? {
+        let roots = if let Some(roots) = Self::rebuild_allocator_state(mem)? {
+            roots
+        } else {
             if mem.used_two_phase_commit() {
                 return Err(DatabaseError::Storage(StorageError::Corrupted(
                     "Primary is corrupted despite 2-phase commit".to_string(),
                 )));
             }
 
-            // 0.3 because the repair takes 3 full scans and the first is done now
-            let mut handle = RepairSession::new(0.3);
+            // 0.5 because the repair takes 2 full scans and the first is done now
+            let mut handle = RepairSession::new(0.5);
             repair_callback(&mut handle);
             if handle.aborted() {
                 return Err(DatabaseError::RepairAborted);
             }
 
             let fell_back = mem.repair_primary_corrupted();
-            // We need to invalidate the userspace cache, because walking the tree in verify_primary_checksums() may
+            // We need to invalidate the userspace cache, because walking the tree in rebuild_allocator_state() may
             // have poisoned it with pages that just got rolled back by repair_primary_corrupted(), since
             // that rolls back a partially committed transaction.
             mem.clear_read_cache();
-            if !fell_back || !Self::primary_verifies(mem)? {
-                return Err(DatabaseError::Storage(StorageError::Corrupted(
+            let roots = if fell_back {
+                Self::rebuild_allocator_state(mem)?
+            } else {
+                None
+            };
+            roots.ok_or_else(|| {
+                StorageError::Corrupted(
                     "Failed to repair database. All roots are corrupted".to_string(),
-                )));
-            }
-        }
-        // 0.6 because the repair takes 3 full scans and the second is done now
-        let mut handle = RepairSession::new(0.6);
+                )
+            })?
+        };
+        // 0.9 because the full scans are done now. There is just the recovery flag left
+        let mut handle = RepairSession::new(0.9);
         repair_callback(&mut handle);
         if handle.aborted() {
             return Err(DatabaseError::RepairAborted);
         }
-
-        let [data_root, system_root] = Self::rebuild_allocator_state(mem, repair_callback)?;
 
         mem.clear_recovery_required()?;
 
@@ -1677,12 +1688,16 @@ impl Database {
         // by storing an empty root during the below commit()
         mem.clear_read_cache();
 
-        Ok([data_root, system_root])
+        Ok(roots)
     }
 
-    // Rebuilds the in-memory allocator state by marking every page reachable from the current
-    // roots (including the pages referenced by the freed-page tables) as allocated. Operates
-    // purely on in-memory state and does not modify the file.
+    // Verifies the checksums of the primary slot's trees, and rebuilds the in-memory allocator
+    // state in the same walk, by marking every page reachable from the current roots (including
+    // the pages referenced by the freed-page tables) as allocated. Operates purely on in-memory
+    // state and does not modify the file.
+    //
+    // Returns None if the checksums are invalid. The allocator state is incomplete in that case,
+    // and also if an error is returned, so it must not be used.
     //
     // The returned roots carry table counts recounted from the trees that were walked. These
     // counts are stored in the commit slot rather than in a page, so no page checksum covers
@@ -1692,42 +1707,34 @@ impl Database {
     // live, or the caller holds the write slot (read transactions never allocate or free).
     fn rebuild_allocator_state(
         mem: &Arc<TransactionalMemory>,
-        repair_callback: &(dyn Fn(&mut RepairSession) + 'static),
-    ) -> Result<[Option<BtreeHeader>; 2], DatabaseError> {
+    ) -> Result<Option<[Option<BtreeHeader>; 2]>> {
         mem.reset_allocator_state()?;
 
-        let data_root = {
-            let root = mem.get_data_root();
-            let untracked = Arc::new(TransactionGuard::untracked());
+        // The checksums can't detect a page that is shared by two parents, but marking it
+        // allocated a second time fails. Don't return that error until the walk is done,
+        // because invalid checksums need to return None instead.
+        let mut marked = Ok(());
+        let mut mark = |page| {
+            if marked.is_ok() {
+                marked = mem.mark_page_allocated(page);
+            }
+        };
+        if !Self::primary_verifies(mem, &mut mark)? {
+            return Ok(None);
+        }
+        marked?;
+
+        let recount = |root| -> Result<Option<BtreeHeader>> {
             let tables = TableTree::new(
                 root,
                 PageHint::NoReuse,
-                untracked,
+                Arc::new(TransactionGuard::untracked()),
                 PageResolver::new(mem.clone()),
             )?;
-            tables.visit_all_pages(|path| mem.mark_page_allocated(path.page_number()))?;
-            Self::with_recounted_length(root, tables.count_tables()?)
+            Ok(Self::with_recounted_length(root, tables.count_tables()?))
         };
-
-        // 0.9 because the repair takes 3 full scans and the third is done now. There is just some system tables left
-        let mut handle = RepairSession::new(0.9);
-        repair_callback(&mut handle);
-        if handle.aborted() {
-            return Err(DatabaseError::RepairAborted);
-        }
-
-        let system_root = {
-            let root = mem.get_system_root();
-            let untracked = Arc::new(TransactionGuard::untracked());
-            let system_tables = TableTree::new(
-                root,
-                PageHint::NoReuse,
-                untracked,
-                PageResolver::new(mem.clone()),
-            )?;
-            system_tables.visit_all_pages(|path| mem.mark_page_allocated(path.page_number()))?;
-            Self::with_recounted_length(root, system_tables.count_tables()?)
-        };
+        let data_root = recount(mem.get_data_root())?;
+        let system_root = recount(mem.get_system_root())?;
 
         Self::visit_freed_tree(system_root, DATA_FREED_TABLE, mem.clone(), |page| {
             mem.mark_page_allocated(page)
@@ -1746,7 +1753,7 @@ impl Database {
             Self::check_repaired_allocated_pages_table(system_root, mem.clone())?;
         }
 
-        Ok([data_root, system_root])
+        Ok(Some([data_root, system_root]))
     }
 
     fn with_recounted_length(root: Option<BtreeHeader>, length: u64) -> Option<BtreeHeader> {
@@ -1774,18 +1781,15 @@ impl Database {
     }
 
     // Verifies the committed trees and rebuilds the allocator state from them, without writing to
-    // the file. The checksums alone would accept a page that two parents share; the rebuild
-    // rejects one, since it finds the page already allocated.
+    // the file.
     fn rebuild_verified_allocator_state(mem: &Arc<TransactionalMemory>) -> Result {
-        if !Self::verify_primary_checksums(mem.clone())? {
+        // Freed-page tables retain the pages that readers and persistent savepoints still
+        // reference. Rebuilding must keep those allocated as well as the current trees.
+        let Some(roots) = Self::rebuild_allocator_state(mem)? else {
             return Err(StorageError::Corrupted(
                 "Committed trees are corrupted".to_string(),
             ));
-        }
-        // Freed-page tables retain the pages that readers and persistent savepoints still
-        // reference. Rebuilding must keep those allocated as well as the current trees.
-        let roots = Self::rebuild_allocator_state(mem, &|_| {})
-            .map_err(DatabaseError::into_storage_error_or_corrupted)?;
+        };
         if roots != [mem.get_data_root(), mem.get_system_root()] {
             return Err(StorageError::Corrupted(
                 "Committed table counts do not match the database trees".to_string(),

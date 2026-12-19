@@ -92,8 +92,13 @@ impl TableTree {
         self.tree.transaction_guard()
     }
 
-    pub(crate) fn verify_checksums(&self, verified: &mut VerifiedSubtrees) -> Result<bool> {
-        if !self.tree.verify_checksum(verified)? {
+    // Calls `visit` for each page. See `RawBtree::verify_checksum()`
+    pub(crate) fn verify_checksums(
+        &self,
+        verified: &mut VerifiedSubtrees,
+        visit: &mut dyn FnMut(PageNumber),
+    ) -> Result<bool> {
+        if !self.tree.verify_checksum(verified, visit)? {
             return Ok(false);
         }
 
@@ -115,7 +120,7 @@ impl TableTree {
                             self.mem.clone(),
                             self.tree.hint(),
                         )
-                        .verify_checksum(verified)?
+                        .verify_checksum(verified, visit)?
                     {
                         return Ok(false);
                     }
@@ -133,6 +138,7 @@ impl TableTree {
                         self.mem.clone(),
                         self.tree.hint(),
                         verified,
+                        visit,
                     )? {
                         return Ok(false);
                     }
@@ -198,6 +204,8 @@ impl TableTree {
         )
     }
 
+    // Only used in debug builds, by check_repaired_allocated_pages_table()
+    #[cfg(debug_assertions)]
     pub(crate) fn visit_all_pages<F>(&self, mut visitor: F) -> Result
     where
         F: FnMut(&PagePath) -> Result,

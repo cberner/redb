@@ -1002,7 +1002,13 @@ impl RawBtree {
         Ok(self.root.map_or(0, |x| x.length))
     }
 
-    pub(crate) fn verify_checksum(&self, verified: &mut VerifiedSubtrees) -> Result<bool> {
+    // Calls `visit` for each page, before the page is read. If a subtree is already in
+    // `verified`, then `visit` is only called for its root
+    pub(crate) fn verify_checksum(
+        &self,
+        verified: &mut VerifiedSubtrees,
+        visit: &mut dyn FnMut(PageNumber),
+    ) -> Result<bool> {
         if let Some(header) = self.root {
             let mut visited = Vec::new();
             let mut budget = self.mem.page_capacity()?;
@@ -1012,6 +1018,7 @@ impl RawBtree {
                 &mut visited,
                 &mut budget,
                 verified,
+                visit,
             )?;
             Ok(height.is_some())
         } else {
@@ -1029,11 +1036,13 @@ impl RawBtree {
         visited: &mut Vec<PageNumber>,
         budget: &mut u64,
         verified: &mut VerifiedSubtrees,
+        visit: &mut dyn FnMut(PageNumber),
     ) -> Result<Option<usize>> {
         if visited.len() >= MAX_BTREE_DEPTH || visited.contains(&page_number) || *budget == 0 {
             return Ok(None);
         }
         *budget -= 1;
+        visit(page_number);
         if let Some(&(checksum, height)) = verified.subtrees.get(&page_number)
             && checksum == expected_checksum
         {
@@ -1072,6 +1081,7 @@ impl RawBtree {
                         visited,
                         budget,
                         verified,
+                        visit,
                     )?
                     else {
                         return Ok(None);
@@ -1143,7 +1153,11 @@ impl<K: Key, V: Value> Btree<K, V> {
         self.root
     }
 
-    pub(crate) fn verify_checksum(&self, verified: &mut VerifiedSubtrees) -> Result<bool> {
+    pub(crate) fn verify_checksum(
+        &self,
+        verified: &mut VerifiedSubtrees,
+        visit: &mut dyn FnMut(PageNumber),
+    ) -> Result<bool> {
         RawBtree::new(
             self.get_root(),
             K::fixed_width(),
@@ -1151,7 +1165,7 @@ impl<K: Key, V: Value> Btree<K, V> {
             self.mem.clone(),
             self.hint,
         )
-        .verify_checksum(verified)
+        .verify_checksum(verified, visit)
     }
 
     pub(crate) fn visit_all_pages<F>(&self, visitor: F) -> Result
@@ -1640,7 +1654,7 @@ mod tests {
             UntypedBtree::new(Some(header), resolver, PageHint::None, Some(8), Some(8));
 
         // Test RawBtree verify_checksum cycle detection: should return Ok(false) due to cycle
-        let verify_res = raw_btree.verify_checksum(&mut VerifiedSubtrees::default());
+        let verify_res = raw_btree.verify_checksum(&mut VerifiedSubtrees::default(), &mut |_| {});
         assert!(verify_res.is_ok());
         assert!(!verify_res.unwrap());
 
@@ -1716,7 +1730,7 @@ mod tests {
         let raw_btree = RawBtree::new(Some(header), Some(8), Some(8), resolver, PageHint::None);
         assert!(
             !raw_btree
-                .verify_checksum(&mut VerifiedSubtrees::default())
+                .verify_checksum(&mut VerifiedSubtrees::default(), &mut |_| {})
                 .unwrap()
         );
     }
@@ -1773,14 +1787,24 @@ mod tests {
         let resolver = PageResolver::new(mem);
         let raw_btree = RawBtree::new(Some(header), Some(8), Some(8), resolver, PageHint::None);
         let mut verified = VerifiedSubtrees::with_capacity(100);
-        assert!(raw_btree.verify_checksum(&mut verified).unwrap());
+        let mut visited = vec![];
+        let mut visit = |page| visited.push(page);
+        assert!(
+            raw_btree
+                .verify_checksum(&mut verified, &mut visit)
+                .unwrap()
+        );
+        assert_eq!(visited, [header.root, leaves[0].0, leaves[1].0]);
         assert_eq!(verified.subtrees[&header.root], (header.checksum, 2));
 
         // A subtree that is found again counts with its whole height against the depth limit
         for (height, verifies) in [(MAX_BTREE_DEPTH - 1, true), (MAX_BTREE_DEPTH, false)] {
             let mut deep = VerifiedSubtrees::with_capacity(100);
             deep.insert(leaves[0].0, leaves[0].1, height);
-            assert_eq!(raw_btree.verify_checksum(&mut deep).unwrap(), verifies);
+            assert_eq!(
+                raw_btree.verify_checksum(&mut deep, &mut |_| {}).unwrap(),
+                verifies
+            );
         }
 
         // The walk now ends at the root, so it does not see that a leaf has changed
@@ -1791,10 +1815,17 @@ mod tests {
             .position(|bytes| bytes == b"value123");
         leaf.memory_mut()[value.unwrap()] ^= 1;
         drop(leaf);
-        assert!(raw_btree.verify_checksum(&mut verified).unwrap());
+        visited.clear();
+        let mut visit = |page| visited.push(page);
+        assert!(
+            raw_btree
+                .verify_checksum(&mut verified, &mut visit)
+                .unwrap()
+        );
+        assert_eq!(visited, [header.root]);
         assert!(
             !raw_btree
-                .verify_checksum(&mut VerifiedSubtrees::default())
+                .verify_checksum(&mut VerifiedSubtrees::default(), &mut |_| {})
                 .unwrap()
         );
     }
@@ -1898,7 +1929,7 @@ mod tests {
         .unwrap();
 
         // Every checksum is the one its parent records
-        assert!(Database::verify_primary_checksums(mem.clone()).unwrap());
+        assert!(Database::primary_verifies(&mem, &mut |_| {}).unwrap());
         mem.close(None).unwrap();
         drop(page_allocator);
         drop(mem);

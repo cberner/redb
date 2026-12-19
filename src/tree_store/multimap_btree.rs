@@ -162,6 +162,7 @@ pub(super) fn verify_tree_and_subtree_checksums(
     mem: PageResolver,
     hint: PageHint,
     verified: &mut VerifiedSubtrees,
+    visit: &mut dyn FnMut(PageNumber),
 ) -> Result<bool> {
     if let Some(header) = root {
         if !RawBtree::new(
@@ -171,7 +172,7 @@ pub(super) fn verify_tree_and_subtree_checksums(
             mem.clone(),
             hint,
         )
-        .verify_checksum(verified)?
+        .verify_checksum(verified, visit)?
         {
             return Ok(false);
         }
@@ -189,7 +190,7 @@ pub(super) fn verify_tree_and_subtree_checksums(
                     mem.clone(),
                     hint,
                 )
-                .verify_checksum(verified)?
+                .verify_checksum(verified, visit)?
                 {
                     return Ok(false);
                 }
