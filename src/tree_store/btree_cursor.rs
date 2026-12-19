@@ -2618,7 +2618,7 @@ mod tests {
                 PageHint::None,
             );
             assert!(
-                raw.verify_checksum(&mut VerifiedSubtrees::default())
+                raw.verify_checksum(&mut VerifiedSubtrees::default(), &mut |_| {})
                     .unwrap()
             );
         }

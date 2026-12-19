@@ -4,6 +4,8 @@
 * Improve performance of opening a database that was not shut down cleanly, and of
   `check_integrity()`.
 * Improve performance of repair and `check_integrity()` for databases with persistent savepoints.
+* Improve performance of repair. Opening a database that was not shut down cleanly is up to 2x
+  faster.
 * Fix writes of a key or value whose encoding is not as long as its type's `fixed_width()`, and
   `insert_reserve()` calls with any other length, which could silently overwrite neighboring
   entries. They now panic before anything is written.
