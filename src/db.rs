@@ -5,7 +5,7 @@ use crate::tree_store::ReadOnlyBackend;
 use crate::tree_store::{
     AllocationPolicy, BtreeHeader, HeaderGuard, InternalTableDefinition, PAGE_SIZE, PageHint,
     PageNumber, PageResolver, SerializedSavepoint, ShrinkPolicy, TableTree, TableType,
-    TransactionalMemory, WriterLock,
+    TransactionalMemory, VerifiedSubtrees, WriterLock,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -19,6 +19,7 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Display, Formatter};
+use core::iter;
 
 use alloc::sync::Arc;
 use core::marker::PhantomData;
@@ -180,6 +181,9 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
 
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) const FULL_RANGE: (Bound<u64>, Bound<u64>) = (Bound::Unbounded, Bound::Unbounded);
+
+// The most subtrees that a verification of the checksums remembers: under 1 MiB of them
+const MAX_VERIFIED_SUBTREES: usize = 10_000;
 
 #[cfg_attr(not(any(windows, unix, target_os = "wasi")), allow(dead_code))]
 const LOCK_BASE: u64 = 1 << 62;
@@ -780,7 +784,7 @@ impl ReadOnlyDatabase {
             Arc::new(guard),
             PageResolver::new(mem.clone()),
         )?;
-        if !tables.verify_checksums()? {
+        if !tables.verify_checksums(&mut VerifiedSubtrees::default())? {
             return Err(StorageError::Corrupted(
                 "Committed trees are corrupted".to_string(),
             ));
@@ -938,35 +942,35 @@ impl Database {
         system_root: Option<BtreeHeader>,
     ) -> Result<bool> {
         let resolver = PageResolver::new(mem.clone());
-        let table_tree = TableTree::new(
-            data_root,
-            PageHint::NoReuse,
-            Arc::new(TransactionGuard::untracked()),
-            resolver.clone(),
-        )?;
-        if !table_tree.verify_checksums()? {
-            return Ok(false);
-        }
         let system_table_tree = TableTree::new(
             system_root,
             PageHint::NoReuse,
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
-        if !system_table_tree.verify_checksums()? {
+        if !system_table_tree.verify_checksums(&mut VerifiedSubtrees::default())? {
             return Ok(false);
         }
         // A persistent savepoint keeps the pages of the user tree it saved, and restoring it makes
         // them the current tree again, so they are part of the committed state. The system tree
         // verified above, so the savepoint records are intact.
-        for user_root in Self::persistent_savepoint_roots(&system_table_tree, resolver.clone())? {
-            let saved_tree = TableTree::new(
+        let savepoint_roots =
+            Self::persistent_savepoint_roots(&system_table_tree, resolver.clone())?;
+        // A savepoint's tree is mostly pages of the data tree, or of another savepoint's tree.
+        // Without a savepoint no page is shared, so nothing is remembered
+        let mut verified = VerifiedSubtrees::with_capacity(if savepoint_roots.is_empty() {
+            0
+        } else {
+            MAX_VERIFIED_SUBTREES
+        });
+        for user_root in iter::once(data_root).chain(savepoint_roots) {
+            let table_tree = TableTree::new(
                 user_root,
                 PageHint::NoReuse,
                 Arc::new(TransactionGuard::untracked()),
                 resolver.clone(),
             )?;
-            if !saved_tree.verify_checksums()? {
+            if !table_tree.verify_checksums(&mut verified)? {
                 return Ok(false);
             }
         }
