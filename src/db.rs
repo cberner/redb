@@ -2706,7 +2706,7 @@ mod test {
         let (file, path) = tmpfile.into_parts();
 
         // Fails the fourth write of the second commit below; the create makes three
-        let backend = FailingBackend::new(FileBackend::from_file(file), 17);
+        let backend = FailingBackend::new(FileBackend::from_file(file), 15);
         let db = Database::builder()
             .set_cache_size(12686)
             .set_page_size(8 * 1024)
