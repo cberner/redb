@@ -10,6 +10,8 @@
   `insert_reserve()` calls with any other length, which could silently overwrite neighboring
   entries. They now panic before anything is written.
 * Improve performance of large commits, such as bulk loads.
+* Improve performance of commits that change more data than fits in the write buffer, which is up to
+  half of the cache. Pages already written to the file are no longer written a second time.
 * Fix a performance regression, introduced in 4.2.0, where reads that miss the cache could be several
   times slower after a commit.
 

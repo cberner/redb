@@ -26,14 +26,27 @@ pub(super) struct WritablePage {
     buffer: Arc<Mutex<LRUWriteCache>>,
     offset: u64,
     data: Arc<[u8]>,
+    // Whether this WritablePage has modified the page. The buffer tracks whether the page is dirty
+    modified: bool,
 }
 
 impl WritablePage {
+    // `data` must be out on loan from the slot at `offset` in `buffer`
+    fn new(buffer: Arc<Mutex<LRUWriteCache>>, offset: u64, data: Arc<[u8]>) -> Self {
+        Self {
+            buffer,
+            offset,
+            data,
+            modified: false,
+        }
+    }
+
     pub(super) fn mem(&self) -> &[u8] {
         &self.data
     }
 
     pub(super) fn mem_mut(&mut self) -> &mut [u8] {
+        self.modified = true;
         Arc::get_mut(&mut self.data).unwrap()
     }
 }
@@ -47,7 +60,7 @@ impl Drop for WritablePage {
             Ok(buffer) => (buffer, false),
             Err(err) => (err.into_inner(), true),
         };
-        let returned = buffer.return_value(self.offset, self.data.clone());
+        let returned = buffer.return_value(self.offset, self.data.clone(), self.modified);
         assert!(returned || poisoned);
     }
 }
@@ -66,58 +79,71 @@ impl<I: SliceIndex<[u8]>> IndexMut<I> for WritablePage {
     }
 }
 
-#[derive(Default)]
+struct BufferedPage {
+    // None while the page is out on loan to a WritablePage
+    data: Option<Arc<[u8]>>,
+    // False if the file already holds this data: the page was opened for writing, but has not been
+    // modified. It can be dropped without writing it.
+    dirty: bool,
+}
+
 struct LRUWriteCache {
-    cache: LRUCache<Option<Arc<[u8]>>>,
+    cache: LRUCache<BufferedPage>,
 }
 
 impl LRUWriteCache {
     fn new() -> Self {
         Self {
-            cache: LRUCache::default(),
+            cache: LRUCache::new(),
         }
     }
 
-    fn insert(&mut self, key: u64, value: Arc<[u8]>) {
-        assert!(self.cache.insert(key, Some(value)).is_none());
+    fn insert(&mut self, key: u64, value: Arc<[u8]>, dirty: bool) {
+        let page = BufferedPage {
+            data: Some(value),
+            dirty,
+        };
+        assert!(self.cache.insert(key, page).is_none());
     }
 
     fn get(&self, key: u64) -> Option<&Arc<[u8]>> {
-        self.cache.get(key).map(|x| x.as_ref().unwrap())
+        self.cache.get(key).map(|x| x.data.as_ref().unwrap())
     }
 
     fn remove(&mut self, key: u64) -> Option<Arc<[u8]>> {
-        if let Some(value) = self.cache.remove(key) {
-            assert!(value.is_some());
-            return value;
+        if let Some(page) = self.cache.remove(key) {
+            assert!(page.data.is_some());
+            return page.data;
         }
         None
     }
 
     // Returns false if the value was not out on loan
-    fn return_value(&mut self, key: u64, value: Arc<[u8]>) -> bool {
-        self.cache
-            .get_mut(key)
-            .is_some_and(|slot| slot.replace(value).is_none())
+    fn return_value(&mut self, key: u64, value: Arc<[u8]>, modified: bool) -> bool {
+        self.cache.get_mut(key).is_some_and(|page| {
+            page.dirty |= modified;
+            page.data.replace(value).is_none()
+        })
     }
 
     fn take_value(&mut self, key: u64) -> Option<Arc<[u8]>> {
-        if let Some(value) = self.cache.get_mut(key) {
-            let result = value.take().unwrap();
+        if let Some(page) = self.cache.get_mut(key) {
+            let result = page.data.take().unwrap();
             return Some(result);
         }
         None
     }
 
-    fn pop_lowest_priority(&mut self) -> Option<(u64, Arc<[u8]>)> {
+    // Returns the page's offset, its data, and whether it is dirty
+    fn pop_lowest_priority(&mut self) -> Option<(u64, Arc<[u8]>, bool)> {
         for _ in 0..self.cache.len() {
-            if let Some((k, v)) = self.cache.pop_lowest_priority() {
-                if let Some(v_inner) = v {
-                    return Some((k, v_inner));
+            if let Some((k, mut page)) = self.cache.pop_lowest_priority() {
+                if let Some(data) = page.data.take() {
+                    return Some((k, data, page.dirty));
                 }
 
                 // Value is borrowed by take_value(). We can't evict it, so put it back.
-                self.cache.insert(k, v);
+                self.cache.insert(k, page);
             } else {
                 break;
             }
@@ -555,7 +581,7 @@ impl PagedCachedFile {
             let bytes: usize = write_buffer
                 .cache
                 .iter()
-                .flat_map(|(_, page)| page)
+                .filter_map(|(_, page)| page.data.as_ref())
                 .map(|page| page.len())
                 .sum();
             write_buffer.clear();
@@ -616,8 +642,11 @@ impl PagedCachedFile {
         let mut pages = vec![];
         for stripe in &self.write_buffer {
             let write_buffer = self.lock_stripe(stripe)?;
-            for (offset, buffer) in write_buffer.cache.iter() {
-                pages.push((*offset, buffer.as_ref().unwrap().clone()));
+            for (offset, page) in write_buffer.cache.iter() {
+                let data = page.data.as_ref().unwrap();
+                if page.dirty {
+                    pages.push((*offset, data.clone()));
+                }
             }
         }
         pages.sort_unstable_by_key(|(offset, _)| *offset);
@@ -631,8 +660,8 @@ impl PagedCachedFile {
             // Transfer flushed pages into the read cache so they are available
             // for subsequent reads without a file I/O.  The write buffer is being
             // drained, so the total check only considers the read cache size.
-            for (offset, buffer) in write_buffer.cache.iter_mut() {
-                let buffer = buffer.take().unwrap();
+            for (offset, page) in write_buffer.cache.iter_mut() {
+                let buffer = page.data.take().unwrap();
                 let len = buffer.len();
                 let cache_size = self.read_cache_bytes.fetch_add(len, Ordering::AcqRel);
 
@@ -669,7 +698,7 @@ impl PagedCachedFile {
             for buffer in write_buffer
                 .cache
                 .iter()
-                .filter_map(|(_, buffer)| buffer.as_ref())
+                .filter_map(|(_, page)| page.data.as_ref())
             {
                 // Like flush_write_buffer(), decrement per page rather than storing zero: a
                 // concurrent writer may be adding to a stripe this loop has already passed.
@@ -701,8 +730,9 @@ impl PagedCachedFile {
             let stale: Vec<u64> = write_buffer
                 .cache
                 .iter()
-                .filter_map(|(offset, buffer)| {
-                    let buffer = buffer
+                .filter_map(|(offset, page)| {
+                    let buffer = page
+                        .data
                         .as_ref()
                         .expect("Cannot shrink with writable pages outstanding");
                     (*offset >= threshold || buffer.len() as u64 > threshold - *offset)
@@ -964,8 +994,8 @@ impl PagedCachedFile {
         }
     }
 
-    // Writes lowest-priority pages from `stripe` to the backend until `bytes_needed` bytes have
-    // been flushed, or the stripe runs out of evictable pages. Returns the bytes flushed, which
+    // Evicts lowest-priority pages from `stripe`, writing the dirty ones to the backend, until
+    // `bytes_needed` bytes have been flushed, or the stripe runs out of evictable pages. Returns the bytes flushed, which
     // can overshoot `bytes_needed` by up to a page.
     fn flush_lowest_priority(
         &self,
@@ -975,14 +1005,15 @@ impl PagedCachedFile {
     ) -> Result<usize> {
         let mut flushed = 0;
         while flushed < bytes_needed {
-            if let Some((offset, buffer)) = stripe.pop_lowest_priority() {
+            if let Some((offset, buffer, dirty)) = stripe.pop_lowest_priority() {
                 let removed_len = buffer.len();
                 let result = match writeback {
+                    _ if !dirty => Ok(()),
                     Writeback::Required => self.file.write(offset, &buffer),
                     Writeback::BestEffort => self.file.write_best_effort(offset, &buffer),
                 };
                 if result.is_err() {
-                    stripe.insert(offset, buffer);
+                    stripe.insert(offset, buffer, dirty);
                 }
                 result?;
                 self.write_buffer_bytes
@@ -1117,14 +1148,11 @@ impl PagedCachedFile {
             } else {
                 self.read_direct_into_arc(offset, len)?
             };
-            lock.insert(offset, result);
+            // Unless it is being overwritten, the page was just loaded, so it matches the file
+            lock.insert(offset, result, overwrite);
             lock.take_value(offset).unwrap()
         };
-        Ok(WritablePage {
-            buffer: stripe.clone(),
-            offset,
-            data,
-        })
+        Ok(WritablePage::new(stripe.clone(), offset, data))
     }
 }
 
@@ -1622,6 +1650,51 @@ mod test {
         cached_file.flush().unwrap();
         let expected: Vec<u64> = (0..1000).map(|page| page * 128).collect();
         assert_eq!(*offsets.lock().unwrap(), expected);
+    }
+
+    // Opening a page that was already written to the file must not write it again, unless it
+    // changes, nor lose it from the cache
+    #[test]
+    fn unmodified_page_is_not_written_again() {
+        let (backend, writes) = CountingBackend::new(4096);
+        let cached_file = PagedCachedFile::new(Box::new(backend), 128, 1024);
+
+        // A new page must be written, even if it is left zeroed
+        drop(cached_file.write(0, 128, true).unwrap());
+        cached_file.flush().unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        // The first page comes from the read cache, and the second from the file
+        for offset in [0, 128] {
+            let page = cached_file.write(offset, 128, false).unwrap();
+            assert_eq!(page.mem(), [0; 128]);
+            drop(page);
+        }
+        assert_eq!(cached_file.write_buffer_bytes.load(Ordering::Acquire), 256);
+        cached_file.flush().unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(cached_file.write_buffer_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(cached_file.read_cache_bytes.load(Ordering::Acquire), 256);
+
+        // A change must be written, even if the page is opened again before the flush
+        let mut page = cached_file.write(0, 128, false).unwrap();
+        page.mem_mut().fill(0x33);
+        drop(page);
+        drop(cached_file.write(0, 128, false).unwrap());
+        cached_file.flush().unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+
+        // Evicting unmodified pages, to keep the write buffer at half of the cache, must not write
+        for i in 1..16 {
+            drop(cached_file.write(i * 128, 128, false).unwrap());
+        }
+        assert!(cached_file.write_buffer_bytes.load(Ordering::Acquire) <= 512);
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+        cached_file.invalidate_cache_all();
+        assert_eq!(
+            &*cached_file.read(0, 128, PageHint::None).unwrap(),
+            [0x33; 128].as_slice()
+        );
     }
 
     // discard_write_buffer() must drop buffered pages, so reads fall through to the file

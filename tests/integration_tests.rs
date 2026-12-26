@@ -987,6 +987,116 @@ fn non_durable_commit_persistence() {
     }
 }
 
+// Counts reads, and writes which leave the contents of the file unchanged
+#[derive(Debug)]
+struct RedundantWriteBackend {
+    inner: InMemoryBackend,
+    reads: Arc<AtomicU64>,
+    redundant_writes: Arc<AtomicU64>,
+}
+
+impl StorageBackend for RedundantWriteBackend {
+    fn len(&self) -> Result<u64, BackendError> {
+        self.inner.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.inner.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.inner.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        let mut existing = vec![0; data.len()];
+        self.inner.read(offset, &mut existing)?;
+        if existing == data {
+            self.redundant_writes.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.write(offset, data)
+    }
+}
+
+// A transaction that does not fit in the write buffer writes some of its pages to the file before
+// commit(). The commit must not write them again unless they change, nor evict the pages that
+// readers are using to read them back.
+#[test]
+fn commit_does_not_rewrite_spilled_pages() {
+    const HOT: TableDefinition<u64, &[u8]> = TableDefinition::new("hot");
+    const TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("x");
+    const MULTIMAP: MultimapTableDefinition<u64, u64> = MultimapTableDefinition::new("m");
+    const HOT_ROWS: u64 = 200;
+
+    let reads = Arc::new(AtomicU64::new(0));
+    let redundant_writes = Arc::new(AtomicU64::new(0));
+    let backend = RedundantWriteBackend {
+        inner: InMemoryBackend::new(),
+        reads: reads.clone(),
+        redundant_writes: redundant_writes.clone(),
+    };
+    let db = Database::builder()
+        .set_cache_size(2 * 1024 * 1024)
+        .create_with_backend(backend)
+        .unwrap();
+
+    let txn = db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(HOT).unwrap();
+        for i in 0..HOT_ROWS {
+            table.insert(i, [1; 2000].as_slice()).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+
+    // Returns the number of reads that missed the cache
+    let read_hot_rows = || {
+        let before = reads.load(Ordering::SeqCst);
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(HOT).unwrap();
+        for i in 0..HOT_ROWS {
+            assert_eq!(table.get(i).unwrap().unwrap().value(), [1; 2000]);
+        }
+        reads.load(Ordering::SeqCst) - before
+    };
+
+    let txn = db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(TABLE).unwrap();
+        for i in 0..2_000 {
+            table.insert(i, [2; 2000].as_slice()).unwrap();
+        }
+        // The first keys have enough values for a subtree, and the rest are stored inline
+        let mut table = txn.open_multimap_table(MULTIMAP).unwrap();
+        for key in 0..10 {
+            for value in 0..3_000 {
+                table.insert(key, value).unwrap();
+            }
+        }
+        for key in 10..30_000 {
+            table.insert(key, key).unwrap();
+        }
+    }
+    read_hot_rows();
+    assert_eq!(read_hot_rows(), 0);
+
+    let reads_before = reads.load(Ordering::SeqCst);
+    redundant_writes.store(0, Ordering::SeqCst);
+    txn.commit().unwrap();
+    // Otherwise nothing was spilled, and this does not test anything
+    assert!(reads.load(Ordering::SeqCst) - reads_before > 1_000);
+    assert_eq!(redundant_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(read_hot_rows(), 0);
+
+    let mut db = db;
+    assert!(db.check_integrity().unwrap());
+}
+
 // A Durability::None commit must not write to the storage backend: its dirty pages are retained
 // in the in-memory cache, visible to readers, and only written out by a later durable commit
 #[test]
