@@ -1067,6 +1067,22 @@ impl TransactionalMemory {
         )
     }
 
+    /// Like `lock_header_exclusive`, but returns `None` if a thread or a peer holds the lock
+    pub(crate) fn try_lock_header_exclusive(&self) -> Result<Option<HeaderGuard<'_>>> {
+        let Ok(guard) = self.in_process_header_lock.try_lock() else {
+            return Ok(None);
+        };
+        let shared = self.concurrency_mode.is_multi_process_writable();
+        if shared && !self.storage.try_lock_range(HEADER_LOCK)? {
+            return Ok(None);
+        }
+
+        Ok(Some(HeaderGuard {
+            storage: shared.then_some(&self.storage),
+            _in_process: guard,
+        }))
+    }
+
     /// The exclusive header hold for one operation: `lent` where the caller holds it already, and
     /// a hold of its own otherwise
     pub(crate) fn header_hold<'a>(
