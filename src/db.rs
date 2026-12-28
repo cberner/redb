@@ -899,6 +899,10 @@ impl Database {
     /// If a [`WriteTransaction`] is still alive, this returns
     /// [`DatabaseError::TransactionInProgress`], and the database stays open until the transaction
     /// ends. It then closes as a dropped database does, ignoring any error.
+    ///
+    /// In [`ConcurrencyMode::SingleWriter`] and [`ConcurrencyMode::MultiWriter`], closing or
+    /// dropping the database waits for the lock on the file's header, as described for
+    /// [`ConcurrencyMode`]. It does not wait for another process's write transaction.
     pub fn close(mut self) -> Result<(), DatabaseError> {
         self.close_or_defer()
     }
@@ -2340,6 +2344,13 @@ impl RepairSession {
 /// every other process, and every other process excludes it, with
 /// [`DatabaseError::DatabaseAlreadyOpen`](crate::DatabaseError::DatabaseAlreadyOpen) whatever
 /// generation each implements.
+///
+/// In `SingleWriter` and `MultiWriter` modes the processes coordinate through locks on the file.
+/// Each holds the lock on the file's header briefly, to begin a read transaction, to commit, and
+/// to close. Those calls, and in `MultiWriter` mode [`Database::begin_write`], wait for it in the
+/// other processes, so a process that is suspended while it holds the lock, by a debugger for
+/// example, makes them wait until it resumes or exits. [`Database::try_begin_write`] does not
+/// wait for it.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 #[non_exhaustive]
 pub enum ConcurrencyMode {
