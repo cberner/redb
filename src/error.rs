@@ -719,8 +719,8 @@ pub enum TransactionError {
     Storage(StorageError),
     /// The transaction is still referenced by a table or other object
     ReadTransactionStillInUse(Box<ReadTransaction>),
-    /// Another write transaction is in progress, which [`crate::Database::try_begin_write`]
-    /// does not wait for
+    /// Another write transaction is in progress, or the lock on the file's header is briefly
+    /// held, neither of which [`crate::Database::try_begin_write`] waits for
     WouldBlock,
 }
 
@@ -759,7 +759,10 @@ impl Display for TransactionError {
                 write!(f, "Transaction still in use")
             }
             TransactionError::WouldBlock => {
-                write!(f, "Another write transaction is in progress")
+                write!(
+                    f,
+                    "Another write transaction is in progress, or the lock on the database header is held"
+                )
             }
         }
     }
@@ -929,8 +932,8 @@ pub enum Error {
     LockPoisoned(&'static panic::Location<'static>),
     /// The transaction is still referenced by a table or other object
     ReadTransactionStillInUse(Box<ReadTransaction>),
-    /// Another write transaction is in progress, which [`crate::Database::try_begin_write`]
-    /// does not wait for
+    /// Another write transaction is in progress, or the lock on the file's header is briefly
+    /// held, neither of which [`crate::Database::try_begin_write`] waits for
     WouldBlock,
 }
 
@@ -1070,7 +1073,10 @@ impl Display for Error {
                 write!(f, "Transaction still in use")
             }
             Error::WouldBlock => {
-                write!(f, "Another write transaction is in progress")
+                write!(
+                    f,
+                    "Another write transaction is in progress, or the lock on the database header is held"
+                )
             }
         }
     }

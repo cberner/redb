@@ -14,6 +14,10 @@
   half of the cache. Pages already written to the file are no longer written a second time.
 * Fix a performance regression, introduced in 4.2.0, where reads that miss the cache could be several
   times slower after a commit.
+* Fix `try_begin_write()` in `ConcurrencyMode::MultiWriter`, which waited for the lock on the
+  file's header while holding the lock that admits a writer. It now returns
+  `TransactionError::WouldBlock` while that lock is held, which can happen when no write
+  transaction is in progress.
 
 ## 5.0.1 - 2026-12-02
 * Change `Builder::set_check_integrity_on_open()` to apply to read-only opens (i.e. `open_read_only()`

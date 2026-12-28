@@ -3,8 +3,8 @@ use crate::transaction_tracker::{SavepointId, TransactionId, TransactionTracker}
 use crate::transactions::AllocatorStateLatch;
 use crate::tree_store::ReadOnlyBackend;
 use crate::tree_store::{
-    AllocationPolicy, BtreeHeader, HeaderGuard, InternalTableDefinition, PAGE_SIZE, PageHint,
-    PageNumber, PageResolver, SerializedSavepoint, ShrinkPolicy, TableTree, TableType,
+    AllocationPolicy, BtreeHeader, HeaderGuard, HeaderHold, InternalTableDefinition, PAGE_SIZE,
+    PageHint, PageNumber, PageResolver, SerializedSavepoint, ShrinkPolicy, TableTree, TableType,
     TransactionalMemory, VerifiedSubtrees, WriterLock,
 };
 use crate::types::{Key, Value};
@@ -1973,6 +1973,14 @@ impl Database {
     /// Returns [`TransactionError::WouldBlock`] where [`Self::begin_write`] would wait: while
     /// another write transaction of this database is alive, or, in
     /// [`ConcurrencyMode::MultiWriter`], while another process is in a write transaction.
+    ///
+    /// In [`ConcurrencyMode::MultiWriter`] it also returns [`TransactionError::WouldBlock`] while
+    /// a thread or another process holds the lock on the file's header, which each holds briefly
+    /// to begin a read transaction or to commit. No write transaction need be in progress then,
+    /// and a retry is likely to succeed.
+    ///
+    /// On Windows, in the multi-process modes, the call can still wait for another process that
+    /// is checking one of the file's locks. That wait is brief unless the process is suspended.
     pub fn try_begin_write(&self) -> Result<WriteTransaction, TransactionError> {
         self.mem.check_io_errors()?;
         // In the order begin_write() takes them, and released if the second is not free
@@ -1982,12 +1990,22 @@ impl Database {
             .mem
             .try_lock_writer()?
             .ok_or(TransactionError::WouldBlock)?;
+        // The sync to the file's latest commit is the one wait on the header lock in here
+        let header_hold = if self.mem.concurrency_mode().is_multi_writer() {
+            let guard = self
+                .mem
+                .try_lock_header_exclusive()?
+                .ok_or(TransactionError::WouldBlock)?;
+            Some(HeaderHold::Own(guard))
+        } else {
+            None
+        };
         begin_write_holding(
             &self.transaction_tracker,
             &self.mem,
             slot,
             writer_lock,
-            None,
+            header_hold,
             AllocationPolicy::Default,
         )
     }
@@ -2032,21 +2050,25 @@ fn sync_persistent_savepoints(
 /// holding pages that the file's latest commit does not.
 ///
 /// `writer_lock` proves that the caller holds the writer byte, so that no other process commits
-/// while the header is read and the allocator state loaded from it; `header_lock` is the header
-/// lock the caller already holds, if any.
+/// while the header is read and the allocator state loaded from it; `header_hold` is the header
+/// hold to read it under, if the caller has one, and is released once the header is read unless
+/// it was lent.
 ///
 /// Returns `None` when the handle was already on the file's latest commit. Otherwise returns a
 /// latch that discards the allocator state unless the caller finishes the sync.
 fn sync_to_latest_commit(
     mem: &Arc<TransactionalMemory>,
     writer_lock: &WriterLock,
-    header_lock: Option<&HeaderGuard<'_>>,
+    header_hold: Option<HeaderHold<'_>>,
 ) -> Result<Option<AllocatorStateLatch>> {
     if !mem.concurrency_mode().is_multi_writer() {
         return Ok(None);
     }
     let synced = {
-        let hold = mem.header_hold(header_lock)?;
+        let hold = match header_hold {
+            Some(hold) => hold,
+            None => mem.header_hold(None)?,
+        };
         mem.reload_for_write(writer_lock, &hold)?
     };
     if !synced {
@@ -2092,7 +2114,7 @@ fn begin_write_with_allocation_policy(
         mem,
         slot,
         writer_lock,
-        header_lock,
+        header_lock.map(HeaderHold::Lent),
         allocation_policy,
     )
 }
@@ -2104,10 +2126,10 @@ fn begin_write_holding(
     mem: &Arc<TransactionalMemory>,
     slot: WriteSlot,
     writer_lock: Arc<WriterLock>,
-    header_lock: Option<&HeaderGuard<'_>>,
+    header_hold: Option<HeaderHold<'_>>,
     allocation_policy: AllocationPolicy,
 ) -> Result<WriteTransaction, TransactionError> {
-    let latch = sync_to_latest_commit(mem, &writer_lock, header_lock)?;
+    let latch = sync_to_latest_commit(mem, &writer_lock, header_hold)?;
     // Re-checked after acquiring the write slot: the writer this call blocked on can fail its
     // commit, latching an I/O error and discarding the allocator state. The I/O check comes
     // first so a backend failure is not misreported as corruption
@@ -5216,6 +5238,46 @@ mod active_transaction_test {
         drop(writer_lock);
         assert!(probe.try_lock_range(byte_range(WRITER_BYTE)).unwrap());
         probe.unlock_range(byte_range(WRITER_BYTE)).unwrap();
+    }
+
+    /// A try that finds the header lock held, as it is while a peer registers a read, neither
+    /// waits for it nor keeps the writer byte
+    #[test]
+    fn try_begin_write_does_not_wait_for_the_header_lock() {
+        let tmpfile = crate::create_tempfile();
+        let db = create(tmpfile.path(), ConcurrencyMode::MultiWriter);
+        let probe = probe(tmpfile.path());
+
+        probe.lock_shared_range(HEADER_LOCK).unwrap();
+        let (tried, wait_for_try) = std::sync::mpsc::channel();
+        let trying = std::thread::spawn(move || {
+            let would_block = matches!(
+                db.try_begin_write(),
+                Err(crate::TransactionError::WouldBlock)
+            );
+            tried.send(would_block).unwrap();
+            db
+        });
+        let would_block = wait_for_try.recv_timeout(std::time::Duration::from_secs(10));
+        let writer_byte_free = probe.try_lock_range(byte_range(WRITER_BYTE)).unwrap();
+        // Released before asserting, so that a regression does not leave the test hung
+        if writer_byte_free {
+            probe.unlock_range(byte_range(WRITER_BYTE)).unwrap();
+        }
+        probe.unlock_range(HEADER_LOCK).unwrap();
+        let db = trying.join().unwrap();
+        assert_eq!(would_block, Ok(true));
+        assert!(writer_byte_free);
+
+        // The same from this process, whose threads the in-process half excludes
+        let header_lock = db.mem.lock_header_shared().unwrap();
+        assert!(matches!(
+            db.try_begin_write(),
+            Err(crate::TransactionError::WouldBlock)
+        ));
+        drop(header_lock);
+
+        db.try_begin_write().unwrap().abort().unwrap();
     }
 }
 

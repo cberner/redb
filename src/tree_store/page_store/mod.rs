@@ -25,8 +25,8 @@ pub(crate) use fast_hash::{PageNumberHashMap, PageNumberHashSet};
 pub(crate) use header::PAGE_SIZE;
 pub(crate) use layout::DatabaseLayout;
 pub(crate) use page_manager::{
-    AllocationPolicy, FILE_FORMAT_VERSION3, HeaderGuard, PageAllocator, PageResolver, ShrinkPolicy,
-    TransactionalMemory, WriterLock, xxh3_checksum,
+    AllocationPolicy, FILE_FORMAT_VERSION3, HeaderGuard, HeaderHold, PageAllocator, PageResolver,
+    ShrinkPolicy, TransactionalMemory, WriterLock, xxh3_checksum,
 };
 pub use savepoint::Savepoint;
 pub(crate) use savepoint::SerializedSavepoint;
