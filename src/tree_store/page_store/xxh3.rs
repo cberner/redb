@@ -20,7 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Copied from xxh3 crate, commit hash f5a89eb888490f378cb7b4155d905bbfda9fc5f9
+// Copied from xxh3 crate, commit hash 97fce0de7f73667de2c2480885374b86dbdc02f6
 
 // Unsafe code in this module is limited to:
 // * the load & store helpers of each SIMD backend, which take references to arrays of exactly
@@ -34,7 +34,9 @@ use core::mem::size_of;
 
 // The NEON code loads bytes into its 64-bit lanes in the target's byte order, which is the
 // little-endian order xxh3 is defined in only on a little-endian target
+// The soft-float ABI is incompatible with NEON even in unreachable functions.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
 use core::arch::aarch64::*;
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
@@ -58,6 +60,7 @@ macro_rules! x86_feature_detected {
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
 macro_rules! aarch64_feature_detected {
     ($feature:tt) => {{
         #[cfg(feature = "std")]
@@ -118,10 +121,17 @@ macro_rules! accumulate_block {
             );
         }
     }};
+    // Backends with a block function
+    ($acc:expr, $stripes:expr, $secret:expr, $accum_stripe:expr, $accum_block:expr) => {
+        $accum_block($acc, $stripes, $secret)
+    };
 }
 
 macro_rules! hash_large_helper {
-    ($data:expr, $secret:expr, $scramble:expr, $accum_stripe:expr) => {{
+    (
+        $data:expr, $secret:expr, $scramble:expr, $accum_stripe:expr
+        $(, $accum_block:expr, $accum_last_block:expr)?
+    ) => {{
         let data: &[u8] = $data;
         let secret: &[u8] = $secret;
         let mut accumulators = INIT_ACCUMULATORS;
@@ -135,10 +145,15 @@ macro_rules! hash_large_helper {
         let (stripes, _) = data[..data.len() - 1].as_chunks::<STRIPE_LENGTH>();
         let (full_blocks, last_block) = stripes.split_at(blocks * stripes_per_block);
         for block in full_blocks.chunks_exact(stripes_per_block) {
-            accumulate_block!(&mut accumulators, block, secret, $accum_stripe);
+            accumulate_block!(&mut accumulators, block, secret, $accum_stripe $(, $accum_block)?);
             $scramble(&mut accumulators, secret.last_chunk().unwrap());
         }
-        accumulate_block!(&mut accumulators, last_block, secret, $accum_stripe);
+        accumulate_block!(
+            &mut accumulators,
+            last_block,
+            secret,
+            $accum_stripe $(, $accum_last_block)?
+        );
 
         $accum_stripe(
             &mut accumulators,
@@ -151,9 +166,14 @@ macro_rules! hash_large_helper {
 }
 
 macro_rules! hash64_large_impl {
-    ($data:expr, $seed:expr, $generate:expr, $scramble:expr, $accum_stripe:expr) => {{
-        let secret = $generate($seed);
-        let accumulators = hash_large_helper!($data, &secret, $scramble, $accum_stripe);
+    (
+        $data:expr, $secret:expr, $scramble:expr, $accum_stripe:expr
+        $(, $accum_block:expr, $accum_last_block:expr)?
+    ) => {{
+        let secret: &[u8; DEFAULT_SECRET.len()] = $secret;
+        let accumulators = hash_large_helper!(
+            $data, secret, $scramble, $accum_stripe $(, $accum_block, $accum_last_block)?
+        );
 
         merge_accumulators(
             accumulators,
@@ -164,9 +184,14 @@ macro_rules! hash64_large_impl {
 }
 
 macro_rules! hash128_large_impl {
-    ($data:expr, $seed:expr, $generate:expr, $scramble:expr, $accum_stripe:expr) => {{
-        let secret = $generate($seed);
-        let accumulators = hash_large_helper!($data, &secret, $scramble, $accum_stripe);
+    (
+        $data:expr, $secret:expr, $scramble:expr, $accum_stripe:expr
+        $(, $accum_block:expr, $accum_last_block:expr)?
+    ) => {{
+        let secret: &[u8; DEFAULT_SECRET.len()] = $secret;
+        let accumulators = hash_large_helper!(
+            $data, secret, $scramble, $accum_stripe $(, $accum_block, $accum_last_block)?
+        );
 
         let low = merge_accumulators(
             accumulators,
@@ -181,6 +206,80 @@ macro_rules! hash128_large_impl {
 
         ((u128::from(high)) << 64) | u128::from(low)
     }};
+}
+
+// With a seed of 0 the secret is DEFAULT_SECRET itself. For a long input, the seeded functions
+// write their secret to the stack and read it right away. A read that spans two of those writes
+// has to wait until both have reached the cache, which takes as long as hashing a few hundred
+// bytes. The unseeded functions read DEFAULT_SECRET where it is, and don't wait. They have their
+// own copy of the code for long inputs, which leaves the seeded functions as they were
+
+/// The 64-bit hash of `data` with a seed of 0: what `hash64_with_seed(data, 0)` returns. It's
+/// faster than that call
+#[must_use]
+pub fn hash64(data: &[u8]) -> u64 {
+    if data.len() <= 240 {
+        // A call to hash64_with_seed checks the length again, and has a seed that it doesn't know
+        // is 0. It's 15% to 60% slower for up to 128 bytes
+        hash64_0to240(data, &DEFAULT_SECRET, 0)
+    } else {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if x86_feature_detected!("avx512f") {
+                // SAFETY: the CPU supports AVX-512F, the only feature hash64_large_avx512_unseeded
+                // enables
+                return unsafe { hash64_large_avx512_unseeded(data) };
+            }
+            if x86_feature_detected!("avx2") {
+                // SAFETY: the CPU supports AVX2, the only feature hash64_large_avx2_unseeded
+                // enables
+                return unsafe { hash64_large_avx2_unseeded(data) };
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(not(target_abi = "softfloat"))]
+        {
+            if aarch64_feature_detected!("neon") {
+                // SAFETY: the CPU supports NEON, the only feature hash64_large_neon_unseeded
+                // enables
+                return unsafe { hash64_large_neon_unseeded(data) };
+            }
+        }
+        hash64_large_generic_unseeded(data)
+    }
+}
+
+/// The 128-bit hash of `data` with a seed of 0: what `hash128_with_seed(data, 0)` returns. It's
+/// faster than that call
+#[must_use]
+pub fn hash128(data: &[u8]) -> u128 {
+    if data.len() <= 240 {
+        hash128_0to240(data, &DEFAULT_SECRET, 0)
+    } else {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if x86_feature_detected!("avx512f") {
+                // SAFETY: the CPU supports AVX-512F, the only feature
+                // hash128_large_avx512_unseeded enables
+                return unsafe { hash128_large_avx512_unseeded(data) };
+            }
+            if x86_feature_detected!("avx2") {
+                // SAFETY: the CPU supports AVX2, the only feature hash128_large_avx2_unseeded
+                // enables
+                return unsafe { hash128_large_avx2_unseeded(data) };
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(not(target_abi = "softfloat"))]
+        {
+            if aarch64_feature_detected!("neon") {
+                // SAFETY: the CPU supports NEON, the only feature hash128_large_neon_unseeded
+                // enables
+                return unsafe { hash128_large_neon_unseeded(data) };
+            }
+        }
+        hash128_large_generic_unseeded(data)
+    }
 }
 
 #[must_use]
@@ -200,6 +299,7 @@ pub fn hash64_with_seed(data: &[u8], seed: u64) -> u64 {
             }
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(not(target_abi = "softfloat"))]
         {
             if aarch64_feature_detected!("neon") {
                 // SAFETY: the CPU supports NEON, the only feature hash64_large_neon enables
@@ -227,6 +327,7 @@ pub fn hash128_with_seed(data: &[u8], seed: u64) -> u128 {
             }
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(not(target_abi = "softfloat"))]
         {
             if aarch64_feature_detected!("neon") {
                 // SAFETY: the CPU supports NEON, the only feature hash128_large_neon enables
@@ -346,6 +447,7 @@ fn store_u64s_avx512(values: &mut [u64; 8], value: __m512i) {
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
 #[target_feature(enable = "neon")]
 fn load_bytes_neon(bytes: &[u8; 16]) -> uint8x16_t {
     // SAFETY: bytes is valid for a 16 byte read, and vld1q_u8 needs only u8 alignment
@@ -353,6 +455,7 @@ fn load_bytes_neon(bytes: &[u8; 16]) -> uint8x16_t {
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
 #[target_feature(enable = "neon")]
 fn load_u64s_neon(values: &[u64; 2]) -> uint64x2_t {
     // SAFETY: values is valid for a 16 byte read, and is u64 aligned as vld1q_u64 requires
@@ -360,6 +463,7 @@ fn load_u64s_neon(values: &[u64; 2]) -> uint64x2_t {
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
 #[target_feature(enable = "neon")]
 fn store_u64s_neon(values: &mut [u64; 2], value: uint64x2_t) {
     // SAFETY: values is valid for a 16 byte write, and is u64 aligned as vst1q_u64 requires
@@ -419,6 +523,7 @@ fn scramble_accumulators_avx512(
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
 #[target_feature(enable = "neon")]
 fn scramble_accumulators_neon(
     accumulators: &mut [u64; INIT_ACCUMULATORS.len()],
@@ -477,6 +582,10 @@ fn mul128_and_xor(x: u64, y: u64) -> u64 {
     (z as u64 ^ (z >> 64) as u64)
 }
 
+// The compiler doesn't always inline mix16 and mix32, and the hashes of up to 240 bytes are up to
+// 47% slower with a call to them
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn mix16(data: &[u8], secret: &[u8], seed: u64) -> u64 {
     let x1 = get_u64(data, 0);
     let x2 = get_u64(data, 1);
@@ -486,6 +595,8 @@ fn mix16(data: &[u8], secret: &[u8], seed: u64) -> u64 {
     mul128_and_xor(x1 ^ s1, x2 ^ s2)
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn mix32(state: (u64, u64), data1: &[u8], data2: &[u8], secret: &[u8], seed: u64) -> (u64, u64) {
     let (mut r_low, mut r_high) = state;
 
@@ -556,6 +667,7 @@ fn gen_secret_avx512(seed: u64) -> [u8; DEFAULT_SECRET.len()] {
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
 #[target_feature(enable = "neon")]
 fn accumulate_stripe_neon(
     accumulators: &mut [u64; INIT_ACCUMULATORS.len()],
@@ -632,6 +744,173 @@ fn accumulate_stripe_avx512(
     store_u64s_avx512(accumulators, result);
 }
 
+// Accumulates up to a block of stripes. Same result as calling accumulate_stripe_avx512 on each
+// one, but we sum the products and the inputs separately and swap the input lanes once at the
+// end, instead of once per stripe. That leaves a single add between one stripe and the next.
+// Stripes go in groups of 4 so that the compiler unrolls the inner loop
+//
+// This is a macro so that each call site gets its own copy. The compiler inlines a function
+// with a single caller, which keeps the accumulators in a register across blocks. When it isn't
+// inlined it's slower below about 1 KiB, and #[inline(always)] isn't allowed with
+// #[target_feature]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! accumulate_block_avx512 {
+    ($($name:ident),*) => {$(
+        #[target_feature(enable = "avx512f")]
+        fn $name(
+            accumulators: &mut [u64; INIT_ACCUMULATORS.len()],
+            stripes: &[[u8; STRIPE_LENGTH]],
+            secret: &[u8],
+        ) {
+            let (groups, rest) = stripes.split_at(stripes.len() / 4 * 4);
+            let mut products = load_u64s_avx512(accumulators);
+            let mut inputs = _mm512_setzero_si512();
+            let mut first = 0;
+            for group in groups.chunks_exact(4) {
+                for (j, stripe) in group.iter().enumerate() {
+                    let x = load_bytes_avx512(stripe);
+                    let window = secret_window(secret, (first + j) * SECRET_CONSUME_RATE);
+                    let s = load_bytes_avx512(window);
+                    let z = _mm512_xor_si512(x, s);
+                    let z_low = _mm512_shuffle_epi32::<49>(z);
+                    products = _mm512_add_epi64(products, _mm512_mul_epu32(z, z_low));
+                    inputs = _mm512_add_epi64(inputs, x);
+                }
+                first += 4;
+            }
+            let swapped = _mm512_shuffle_epi32::<78>(inputs);
+            store_u64s_avx512(accumulators, _mm512_add_epi64(products, swapped));
+            for (j, stripe) in rest.iter().enumerate() {
+                let window = secret_window(secret, (groups.len() + j) * SECRET_CONSUME_RATE);
+                accumulate_stripe_avx512(accumulators, stripe, window);
+            }
+        }
+    )*};
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+accumulate_block_avx512!(
+    accumulate_block_avx512_hash64,
+    accumulate_last_block_avx512_hash64,
+    accumulate_block_avx512_hash128,
+    accumulate_block_avx512_hash64_unseeded,
+    accumulate_last_block_avx512_hash64_unseeded,
+    accumulate_block_avx512_hash128_unseeded,
+    accumulate_last_block_avx512_hash128_unseeded
+);
+
+// The same as accumulate_block_avx512, on the two 256-bit halves of the accumulators.
+// hash64_with_seed doesn't use it, since it's up to 20% slower with it at 768 bytes or less
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! accumulate_block_avx2 {
+    ($($name:ident),*) => {$(
+        #[target_feature(enable = "avx2")]
+        fn $name(
+            accumulators: &mut [u64; INIT_ACCUMULATORS.len()],
+            stripes: &[[u8; STRIPE_LENGTH]],
+            secret: &[u8],
+        ) {
+            let (groups, rest) = stripes.split_at(stripes.len() / 4 * 4);
+            let (halves, _) = accumulators.as_chunks_mut::<4>();
+            let mut products = [load_u64s_avx2(&halves[0]), load_u64s_avx2(&halves[1])];
+            let mut inputs = [_mm256_setzero_si256(); 2];
+            let mut first = 0;
+            for group in groups.chunks_exact(4) {
+                for (j, stripe) in group.iter().enumerate() {
+                    let (data, _) = stripe.as_chunks::<32>();
+                    let (window, _) =
+                        secret_window(secret, (first + j) * SECRET_CONSUME_RATE).as_chunks::<32>();
+                    for k in 0..2 {
+                        let x = load_bytes_avx2(&data[k]);
+                        let z = _mm256_xor_si256(x, load_bytes_avx2(&window[k]));
+                        let z_low = _mm256_shuffle_epi32::<49>(z);
+                        products[k] = _mm256_add_epi64(products[k], _mm256_mul_epu32(z, z_low));
+                        inputs[k] = _mm256_add_epi64(inputs[k], x);
+                    }
+                }
+                first += 4;
+            }
+            for k in 0..2 {
+                let swapped = _mm256_shuffle_epi32::<78>(inputs[k]);
+                store_u64s_avx2(&mut halves[k], _mm256_add_epi64(products[k], swapped));
+            }
+            for (j, stripe) in rest.iter().enumerate() {
+                let window = secret_window(secret, (groups.len() + j) * SECRET_CONSUME_RATE);
+                accumulate_stripe_avx2(accumulators, stripe, window);
+            }
+        }
+    )*};
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+accumulate_block_avx2!(
+    accumulate_block_avx2_hash64_unseeded,
+    accumulate_last_block_avx2_hash64_unseeded,
+    accumulate_block_avx2_hash128,
+    accumulate_last_block_avx2_hash128,
+    accumulate_block_avx2_hash128_unseeded,
+    accumulate_last_block_avx2_hash128_unseeded
+);
+
+// The same as accumulate_block_avx512, on the four 128-bit pairs of accumulators. Stripes go one
+// at a time, since in groups of 4 it's 6% to 8% slower up to 512 bytes. Each hash function has
+// its own copy, since with a shared one hash64 and hash128 are 6% to 10% slower from 2 KiB on an
+// Apple M1 with Rust 1.101
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
+macro_rules! accumulate_block_neon {
+    ($($name:ident),*) => {$(
+        #[target_feature(enable = "neon")]
+        fn $name(
+            accumulators: &mut [u64; INIT_ACCUMULATORS.len()],
+            stripes: &[[u8; STRIPE_LENGTH]],
+            secret: &[u8],
+        ) {
+            let (pairs, _) = accumulators.as_chunks_mut::<2>();
+            let mut products = [
+                load_u64s_neon(&pairs[0]),
+                load_u64s_neon(&pairs[1]),
+                load_u64s_neon(&pairs[2]),
+                load_u64s_neon(&pairs[3]),
+            ];
+            let mut inputs = [vdupq_n_u64(0); 4];
+            for (i, stripe) in stripes.iter().enumerate() {
+                let (data, _) = stripe.as_chunks::<16>();
+                let (window, _) = secret_window(secret, i * SECRET_CONSUME_RATE).as_chunks::<16>();
+                // Two pairs at a time, so that vuzp can split the low and high halves of their
+                // four words. That's 19% to 22% faster from 2 KiB than narrowing each pair with
+                // vmovn and vshrn, on an Apple M1 and on Neoverse N2 and V3
+                for k in 0..2 {
+                    let (a, b) = (2 * k, 2 * k + 1);
+                    let x0 = load_bytes_neon(&data[a]);
+                    let x1 = load_bytes_neon(&data[b]);
+                    let z0 = vreinterpretq_u32_u8(veorq_u8(x0, load_bytes_neon(&window[a])));
+                    let z1 = vreinterpretq_u32_u8(veorq_u8(x1, load_bytes_neon(&window[b])));
+                    let low = vuzp1q_u32(z0, z1);
+                    let high = vuzp2q_u32(z0, z1);
+                    products[a] = vmlal_u32(products[a], vget_low_u32(low), vget_low_u32(high));
+                    products[b] = vmlal_high_u32(products[b], low, high);
+                    inputs[a] = vaddq_u64(inputs[a], vreinterpretq_u64_u8(x0));
+                    inputs[b] = vaddq_u64(inputs[b], vreinterpretq_u64_u8(x1));
+                }
+            }
+            for k in 0..4 {
+                let swapped = vextq_u64(inputs[k], inputs[k], 1);
+                store_u64s_neon(&mut pairs[k], vaddq_u64(products[k], swapped));
+            }
+        }
+    )*};
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
+accumulate_block_neon!(
+    accumulate_block_neon_hash64,
+    accumulate_block_neon_hash64_unseeded,
+    accumulate_block_neon_hash128,
+    accumulate_block_neon_hash128_unseeded
+);
+
 fn accumulate_stripe_generic(
     accumulators: &mut [u64; INIT_ACCUMULATORS.len()],
     data: &[u8; STRIPE_LENGTH],
@@ -690,6 +969,11 @@ fn hash64_9to16(data: &[u8], secret: &[u8], seed: u64) -> u64 {
     xxh3_avalanche(result)
 }
 
+// The seeded and the unseeded public functions both reach hash64_0to16, hash64_17to128 and
+// hash64_0to240, and the 128-bit ones. We always inline them, since the compiler leaves calls to
+// some of them otherwise, which is up to 18% slower
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn hash64_0to16(data: &[u8], secret: &[u8], seed: u64) -> u64 {
     if data.is_empty() {
         hash64_0(secret, seed)
@@ -702,30 +986,46 @@ fn hash64_0to16(data: &[u8], secret: &[u8], seed: u64) -> u64 {
     }
 }
 
+// We write out the four rounds, like hash128_17to128 does. A loop over them is up to 55% slower
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn hash64_17to128(data: &[u8], secret: &[u8], seed: u64) -> u64 {
-    let mut result = PRIME64[0].wrapping_mul(data.len() as u64);
-    let iterations = (data.len() - 1) / 32;
-    for i in (0..=iterations).rev() {
-        result = result.wrapping_add(mix16(&data[16 * i..], &secret[32 * i..], seed));
-        result = result.wrapping_add(mix16(
-            &data[data.len() - 16 * (i + 1)..],
-            &secret[32 * i + 16..],
-            seed,
-        ));
+    let len = data.len();
+    let mut result = PRIME64[0].wrapping_mul(len as u64);
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                result = result.wrapping_add(mix16(&data[48..], &secret[96..], seed));
+                result = result.wrapping_add(mix16(&data[len - 64..], &secret[112..], seed));
+            }
+            result = result.wrapping_add(mix16(&data[32..], &secret[64..], seed));
+            result = result.wrapping_add(mix16(&data[len - 48..], &secret[80..], seed));
+        }
+        result = result.wrapping_add(mix16(&data[16..], &secret[32..], seed));
+        result = result.wrapping_add(mix16(&data[len - 32..], &secret[48..], seed));
     }
+    result = result.wrapping_add(mix16(data, secret, seed));
+    result = result.wrapping_add(mix16(&data[len - 16..], &secret[16..], seed));
     xxh3_avalanche(result)
 }
 
+// The chunks after the first eight are added to the result after its avalanche. We sum them up
+// in the loop over the first eight, since a second loop for them is 30% to 45% slower.
+//
+// This isn't inlined, and neither is hash128_129to240. With one of them inlined into its public
+// function, shorter inputs are up to 9% slower
+#[inline(never)]
 fn hash64_129to240(data: &[u8], secret: &[u8], seed: u64) -> u64 {
     let mut result = PRIME64[0].wrapping_mul(data.len() as u64);
+    let mut rest = 0u64;
+    let iterations = data.len() / 16;
     for i in 0..8 {
         result = result.wrapping_add(mix16(&data[16 * i..], &secret[16 * i..], seed));
+        if i + 8 < iterations {
+            rest = rest.wrapping_add(mix16(&data[16 * (i + 8)..], &secret[16 * i + 3..], seed));
+        }
     }
-    result = xxh3_avalanche(result);
-    let iterations = data.len() / 16;
-    for i in 8..iterations {
-        result = result.wrapping_add(mix16(&data[16 * i..], &secret[16 * (i - 8) + 3..], seed));
-    }
+    result = xxh3_avalanche(result).wrapping_add(rest);
     result = result.wrapping_add(mix16(
         &data[data.len() - 16..],
         &secret[MIN_SECRET_SIZE - 17..],
@@ -735,6 +1035,8 @@ fn hash64_129to240(data: &[u8], secret: &[u8], seed: u64) -> u64 {
     xxh3_avalanche(result)
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn hash64_0to240(data: &[u8], secret: &[u8], seed: u64) -> u64 {
     if data.len() <= 16 {
         hash64_0to16(data, secret, seed)
@@ -745,25 +1047,53 @@ fn hash64_0to240(data: &[u8], secret: &[u8], seed: u64) -> u64 {
     }
 }
 
+// The four functions for long inputs without SIMD aren't inlined into the public functions, since
+// inputs of up to 128 bytes are 10% to 30% slower with them inlined
+#[inline(never)]
 fn hash64_large_generic(data: &[u8], seed: u64) -> u64 {
     hash64_large_impl!(
         data,
-        seed,
-        gen_secret_generic,
+        &gen_secret_generic(seed),
+        scramble_accumulators_generic,
+        accumulate_stripe_generic
+    )
+}
+
+#[inline(never)]
+fn hash64_large_generic_unseeded(data: &[u8]) -> u64 {
+    hash64_large_impl!(
+        data,
+        &DEFAULT_SECRET,
         scramble_accumulators_generic,
         accumulate_stripe_generic
     )
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
 #[target_feature(enable = "neon")]
 fn hash64_large_neon(data: &[u8], seed: u64) -> u64 {
     hash64_large_impl!(
         data,
-        seed,
-        gen_secret_generic,
+        &gen_secret_generic(seed),
         scramble_accumulators_neon,
-        accumulate_stripe_neon
+        accumulate_stripe_neon,
+        accumulate_block_neon_hash64,
+        accumulate_block_neon_hash64
+    )
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
+#[target_feature(enable = "neon")]
+fn hash64_large_neon_unseeded(data: &[u8]) -> u64 {
+    hash64_large_impl!(
+        data,
+        &DEFAULT_SECRET,
+        scramble_accumulators_neon,
+        accumulate_stripe_neon,
+        accumulate_block_neon_hash64_unseeded,
+        accumulate_block_neon_hash64_unseeded
     )
 }
 
@@ -772,22 +1102,109 @@ fn hash64_large_neon(data: &[u8], seed: u64) -> u64 {
 fn hash64_large_avx2(data: &[u8], seed: u64) -> u64 {
     hash64_large_impl!(
         data,
-        seed,
-        gen_secret_avx2,
+        &gen_secret_avx2(seed),
+        scramble_accumulators_avx2,
+        accumulate_stripe_avx2
+    )
+}
+
+// The x86 functions with a block function hash up to 512 bytes stripe by stripe instead. It's the
+// same algorithm, and the block function is only faster from 513 bytes on. Without a seed the
+// two aren't inlined into one function, since up to 512 bytes that's 2% to 12% slower
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+fn hash64_large_avx2_unseeded(data: &[u8]) -> u64 {
+    if data.len() <= 512 {
+        hash64_large_avx2_unseeded_stripes(data)
+    } else {
+        hash64_large_avx2_unseeded_blocks(data)
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn hash64_large_avx2_unseeded_stripes(data: &[u8]) -> u64 {
+    hash64_large_impl!(
+        data,
+        &DEFAULT_SECRET,
         scramble_accumulators_avx2,
         accumulate_stripe_avx2
     )
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f")]
-fn hash64_large_avx512(data: &[u8], seed: u64) -> u64 {
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn hash64_large_avx2_unseeded_blocks(data: &[u8]) -> u64 {
     hash64_large_impl!(
         data,
-        seed,
-        gen_secret_avx512,
+        &DEFAULT_SECRET,
+        scramble_accumulators_avx2,
+        accumulate_stripe_avx2,
+        accumulate_block_avx2_hash64_unseeded,
+        accumulate_last_block_avx2_hash64_unseeded
+    )
+}
+
+// With a seed both are in one function, since hash64_with_seed is 20% faster that way up to
+// 1024 bytes
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+fn hash64_large_avx512(data: &[u8], seed: u64) -> u64 {
+    let secret = gen_secret_avx512(seed);
+    if data.len() <= 512 {
+        hash64_large_impl!(
+            data,
+            &secret,
+            scramble_accumulators_avx512,
+            accumulate_stripe_avx512
+        )
+    } else {
+        hash64_large_impl!(
+            data,
+            &secret,
+            scramble_accumulators_avx512,
+            accumulate_stripe_avx512,
+            accumulate_block_avx512_hash64,
+            accumulate_last_block_avx512_hash64
+        )
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+fn hash64_large_avx512_unseeded(data: &[u8]) -> u64 {
+    if data.len() <= 512 {
+        hash64_large_avx512_unseeded_stripes(data)
+    } else {
+        hash64_large_avx512_unseeded_blocks(data)
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+fn hash64_large_avx512_unseeded_stripes(data: &[u8]) -> u64 {
+    hash64_large_impl!(
+        data,
+        &DEFAULT_SECRET,
         scramble_accumulators_avx512,
         accumulate_stripe_avx512
+    )
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+fn hash64_large_avx512_unseeded_blocks(data: &[u8]) -> u64 {
+    hash64_large_impl!(
+        data,
+        &DEFAULT_SECRET,
+        scramble_accumulators_avx512,
+        accumulate_stripe_avx512,
+        accumulate_block_avx512_hash64_unseeded,
+        accumulate_last_block_avx512_hash64_unseeded
     )
 }
 
@@ -870,6 +1287,8 @@ fn hash128_9to16(data: &[u8], secret: &[u8], seed: u64) -> u128 {
     (u128::from(r2_high) << 64) | u128::from(r2_low)
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn hash128_0to16(data: &[u8], secret: &[u8], seed: u64) -> u128 {
     if data.is_empty() {
         hash128_0(secret, seed)
@@ -882,6 +1301,8 @@ fn hash128_0to16(data: &[u8], secret: &[u8], seed: u64) -> u128 {
     }
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn hash128_17to128(data: &[u8], secret: &[u8], seed: u64) -> u128 {
     let len = data.len();
     let mut state = (PRIME64[0].wrapping_mul(len as u64), 0);
@@ -906,6 +1327,7 @@ fn hash128_17to128(data: &[u8], secret: &[u8], seed: u64) -> u128 {
     (u128::from(r_high) << 64) | u128::from(r_low)
 }
 
+#[inline(never)]
 fn hash128_129to240(data: &[u8], secret: &[u8], seed: u64) -> u128 {
     let len = data.len();
     let iterations = len / 32;
@@ -950,6 +1372,8 @@ fn hash128_129to240(data: &[u8], secret: &[u8], seed: u64) -> u128 {
     (u128::from(r_high) << 64) | u128::from(r_low)
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn hash128_0to240(data: &[u8], secret: &[u8], seed: u64) -> u128 {
     if data.len() <= 16 {
         hash128_0to16(data, secret, seed)
@@ -960,48 +1384,170 @@ fn hash128_0to240(data: &[u8], secret: &[u8], seed: u64) -> u128 {
     }
 }
 
+#[inline(never)]
 fn hash128_large_generic(data: &[u8], seed: u64) -> u128 {
     hash128_large_impl!(
         data,
-        seed,
-        gen_secret_generic,
+        &gen_secret_generic(seed),
+        scramble_accumulators_generic,
+        accumulate_stripe_generic
+    )
+}
+
+#[inline(never)]
+fn hash128_large_generic_unseeded(data: &[u8]) -> u128 {
+    hash128_large_impl!(
+        data,
+        &DEFAULT_SECRET,
         scramble_accumulators_generic,
         accumulate_stripe_generic
     )
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
 #[target_feature(enable = "neon")]
 fn hash128_large_neon(data: &[u8], seed: u64) -> u128 {
     hash128_large_impl!(
         data,
-        seed,
-        gen_secret_generic,
+        &gen_secret_generic(seed),
         scramble_accumulators_neon,
-        accumulate_stripe_neon
+        accumulate_stripe_neon,
+        accumulate_block_neon_hash128,
+        accumulate_block_neon_hash128
+    )
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(not(target_abi = "softfloat"))]
+#[target_feature(enable = "neon")]
+fn hash128_large_neon_unseeded(data: &[u8]) -> u128 {
+    hash128_large_impl!(
+        data,
+        &DEFAULT_SECRET,
+        scramble_accumulators_neon,
+        accumulate_stripe_neon,
+        accumulate_block_neon_hash128_unseeded,
+        accumulate_block_neon_hash128_unseeded
     )
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 fn hash128_large_avx2(data: &[u8], seed: u64) -> u128 {
+    let secret = gen_secret_avx2(seed);
+    if data.len() <= 512 {
+        hash128_large_impl!(
+            data,
+            &secret,
+            scramble_accumulators_avx2,
+            accumulate_stripe_avx2
+        )
+    } else {
+        hash128_large_impl!(
+            data,
+            &secret,
+            scramble_accumulators_avx2,
+            accumulate_stripe_avx2,
+            accumulate_block_avx2_hash128,
+            accumulate_last_block_avx2_hash128
+        )
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+fn hash128_large_avx2_unseeded(data: &[u8]) -> u128 {
+    if data.len() <= 512 {
+        hash128_large_avx2_unseeded_stripes(data)
+    } else {
+        hash128_large_avx2_unseeded_blocks(data)
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn hash128_large_avx2_unseeded_stripes(data: &[u8]) -> u128 {
     hash128_large_impl!(
         data,
-        seed,
-        gen_secret_avx2,
+        &DEFAULT_SECRET,
         scramble_accumulators_avx2,
         accumulate_stripe_avx2
     )
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f")]
-fn hash128_large_avx512(data: &[u8], seed: u64) -> u128 {
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn hash128_large_avx2_unseeded_blocks(data: &[u8]) -> u128 {
     hash128_large_impl!(
         data,
-        seed,
-        gen_secret_avx512,
+        &DEFAULT_SECRET,
+        scramble_accumulators_avx2,
+        accumulate_stripe_avx2,
+        accumulate_block_avx2_hash128_unseeded,
+        accumulate_last_block_avx2_hash128_unseeded
+    )
+}
+
+// The last block goes to the same function as the whole blocks here. With a copy of its own,
+// this is up to 8% slower at 2 KiB to 4 KiB when built with Rust 1.89
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+fn hash128_large_avx512(data: &[u8], seed: u64) -> u128 {
+    let secret = gen_secret_avx512(seed);
+    if data.len() <= 512 {
+        hash128_large_impl!(
+            data,
+            &secret,
+            scramble_accumulators_avx512,
+            accumulate_stripe_avx512
+        )
+    } else {
+        hash128_large_impl!(
+            data,
+            &secret,
+            scramble_accumulators_avx512,
+            accumulate_stripe_avx512,
+            accumulate_block_avx512_hash128,
+            accumulate_block_avx512_hash128
+        )
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+fn hash128_large_avx512_unseeded(data: &[u8]) -> u128 {
+    if data.len() <= 512 {
+        hash128_large_avx512_unseeded_stripes(data)
+    } else {
+        hash128_large_avx512_unseeded_blocks(data)
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+fn hash128_large_avx512_unseeded_stripes(data: &[u8]) -> u128 {
+    hash128_large_impl!(
+        data,
+        &DEFAULT_SECRET,
         scramble_accumulators_avx512,
         accumulate_stripe_avx512
+    )
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+fn hash128_large_avx512_unseeded_blocks(data: &[u8]) -> u128 {
+    hash128_large_impl!(
+        data,
+        &DEFAULT_SECRET,
+        scramble_accumulators_avx512,
+        accumulate_stripe_avx512,
+        accumulate_block_avx512_hash128_unseeded,
+        accumulate_last_block_avx512_hash128_unseeded
     )
 }
