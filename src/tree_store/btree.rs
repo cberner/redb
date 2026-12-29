@@ -3,7 +3,7 @@ use crate::sync::Mutex;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
     LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, PageType, ReplaceValue, branch_checksum,
-    leaf_checksum,
+    check_entry_lengths, leaf_checksum,
 };
 use crate::tree_store::btree_cursor::{BtreeCursor, BtreeCursorMut, CursorMut, Position};
 use crate::tree_store::btree_iters::{bounds_are_empty, encode_bounds};
@@ -450,12 +450,17 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
         key: &K::SelfType<'_>,
         value: &V::SelfType<'_>,
     ) -> Result<Option<AccessGuard<'_, V>>> {
+        let value_bytes = V::as_bytes(value);
+        let key_bytes = K::as_bytes(key);
+        let value_bytes = value_bytes.as_ref();
+        let key_bytes = key_bytes.as_ref();
+        check_entry_lengths::<K, V>(key_bytes.len(), value_bytes.len())?;
         #[cfg(feature = "logging")]
         trace!(
             "Btree(root={:?}): Inserting {:?} with value of length {}",
             &self.root,
             key,
-            V::as_bytes(value).as_ref().len()
+            value_bytes.len()
         );
         let mut operation: MutateHelper<'_, '_, K, V> = MutateHelper::new(
             &mut self.root,
@@ -463,7 +468,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
             &mut self.local_freed,
             &self.allocated_pages,
         );
-        let result = operation.insert(key, value);
+        let result = operation.insert_bytes(key_bytes, value_bytes);
         merge_freed_pages(&self.freed_pages, &mut self.local_freed);
         let (old_value, _) = result?;
         Ok(old_value)
@@ -877,6 +882,9 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> BtreeMut<K, V> {
         key: &K::SelfType<'_>,
         value_length: usize,
     ) -> Result<AccessGuardMutInPlace<'_, V>> {
+        let key_bytes = K::as_bytes(key);
+        let key_bytes = key_bytes.as_ref();
+        check_entry_lengths::<K, V>(key_bytes.len(), value_length)?;
         #[cfg(feature = "logging")]
         trace!(
             "Btree(root={:?}): Inserting {:?} with {} reserved bytes for the value",
@@ -890,7 +898,7 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> BtreeMut<K, V> {
             &mut self.local_freed,
             &self.allocated_pages,
         );
-        let result = operation.insert(key, &V::from_bytes(&value));
+        let result = operation.insert_bytes(key_bytes, &value);
         merge_freed_pages(&self.freed_pages, &mut self.local_freed);
         let (_, guard) = result?;
         Ok(guard)

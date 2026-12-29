@@ -1805,6 +1805,86 @@ fn abort() {
 }
 
 #[test]
+fn insert_serializes_key_and_value_once() {
+    use std::cell::Cell;
+
+    #[derive(Debug)]
+    struct Counted {
+        bytes: Vec<u8>,
+        calls: Cell<usize>,
+    }
+
+    impl Value for Counted {
+        type SelfType<'a> = Self;
+        type AsBytes<'a> = Vec<u8>;
+
+        fn fixed_width() -> Option<usize> {
+            None
+        }
+
+        fn from_bytes<'a>(data: &'a [u8]) -> Self
+        where
+            Self: 'a,
+        {
+            Self {
+                bytes: data.to_vec(),
+                calls: Cell::new(0),
+            }
+        }
+
+        fn as_bytes<'a, 'b: 'a>(value: &'a Self) -> Vec<u8>
+        where
+            Self: 'b,
+        {
+            value.calls.set(value.calls.get() + 1);
+            value.bytes.clone()
+        }
+
+        fn type_name() -> TypeName {
+            TypeName::new("Counted")
+        }
+    }
+
+    impl Key for Counted {
+        fn compare(left: &[u8], right: &[u8]) -> Ordering {
+            left.cmp(right)
+        }
+    }
+
+    const TABLE: TableDefinition<Counted, Counted> = TableDefinition::new("counted");
+    let db = Database::builder()
+        .create_with_backend(InMemoryBackend::new())
+        .unwrap();
+    let txn = db.begin_write().unwrap();
+    let mut table = txn.open_table(TABLE).unwrap();
+    let key = Counted::from_bytes(b"key");
+    let value = Counted::from_bytes(b"value");
+
+    table.insert(&key, &value).unwrap();
+
+    assert_eq!(key.calls.take(), 1);
+    assert_eq!(value.calls.take(), 1);
+
+    let redb::Entry::Occupied(mut entry) = table.entry(Counted::from_bytes(b"key")).unwrap() else {
+        unreachable!();
+    };
+    entry.insert(&value).unwrap();
+    assert_eq!(value.calls.take(), 1);
+
+    table
+        .entry(Counted::from_bytes(b"other"))
+        .unwrap()
+        .or_insert(&value)
+        .unwrap();
+    assert_eq!(value.calls.get(), 1);
+
+    const RESERVED: TableDefinition<Counted, &[u8]> = TableDefinition::new("reserved");
+    let mut reserved = txn.open_table(RESERVED).unwrap();
+    reserved.insert_reserve(&key, 8).unwrap();
+    assert_eq!(key.calls.get(), 1);
+}
+
+#[test]
 fn insert_overwrite() {
     let tmpfile = create_tempfile();
     let db = Database::create(tmpfile.path()).unwrap();
@@ -1885,6 +1965,10 @@ fn insert_reserve() {
     let write_txn = db.begin_write().unwrap();
     {
         let mut table = write_txn.open_table(def).unwrap();
+        assert!(matches!(
+            table.insert_reserve("hello", usize::MAX),
+            Err(StorageError::ValueTooLarge(usize::MAX))
+        ));
         let mut reserved = table.insert_reserve("hello", value.len()).unwrap();
         reserved.as_mut().copy_from_slice(value.as_bytes());
     }

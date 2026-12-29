@@ -1,6 +1,8 @@
 # redb - Changelog
 
 ## 5.0.2 - 2026-XX-XX
+* Improve performance of `insert()`, `insert_reserve()`, and the `entry()` API. Keys and values are
+  now serialized once instead of twice.
 * Improve performance of opening a database that was not shut down cleanly, and of
   `check_integrity()`.
 * Improve performance of repair and `check_integrity()` for databases with persistent savepoints.
