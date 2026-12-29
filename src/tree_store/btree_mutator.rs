@@ -659,15 +659,6 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(crate) fn insert(
-        &mut self,
-        key: &K::SelfType<'_>,
-        value: &V::SelfType<'_>,
-    ) -> Result<(Option<AccessGuard<'a, V>>, AccessGuardMutInPlace<'a, V>)> {
-        self.insert_bytes(K::as_bytes(key).as_ref(), V::as_bytes(value).as_ref())
-    }
-
-    #[allow(clippy::type_complexity)]
     pub(super) fn insert_bytes(
         &mut self,
         key_bytes: &[u8],

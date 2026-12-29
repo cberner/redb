@@ -250,9 +250,6 @@ impl<'txn, K: Key + 'static, V: Value + 'static> Table<'txn, K, V> {
         key: impl Borrow<K::SelfType<'k>>,
         value: impl Borrow<V::SelfType<'v>>,
     ) -> Result<Option<AccessGuard<'_, V>>> {
-        let value_len = V::as_bytes(value.borrow()).as_ref().len();
-        let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        check_entry_lengths::<K, V>(key_len, value_len)?;
         self.tree.insert(key.borrow(), value.borrow())
     }
 
@@ -389,8 +386,6 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> Table<'_, K, V> {
         key: impl Borrow<K::SelfType<'a>>,
         value_length: usize,
     ) -> Result<AccessGuardMutInPlace<'_, V>> {
-        let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        check_entry_lengths::<K, V>(key_len, value_length)?;
         self.tree.insert_reserve(key.borrow(), value_length)
     }
 }
@@ -1181,9 +1176,6 @@ impl<'a, 'k, K: Key + 'static, V: Value + 'static> OccupiedEntry<'a, 'k, K, V> {
         &mut self,
         value: impl Borrow<V::SelfType<'v>>,
     ) -> Result<AccessGuard<'_, V>> {
-        let value_len = V::as_bytes(value.borrow()).as_ref().len();
-        let key_len = K::as_bytes(&self.key).as_ref().len();
-        check_entry_lengths::<K, V>(key_len, value_len)?;
         self.tree.insert(&self.key, value.borrow())?.ok_or_else(|| {
             StorageError::Corrupted(
                 "entry for key disappeared while OccupiedEntry was live".to_string(),
@@ -1231,9 +1223,6 @@ impl<'a, 'k, K: Key + 'static, V: Value + 'static> VacantEntry<'a, 'k, K, V> {
 
     /// Inserts `value` with the entry's key and returns a mutable accessor to it.
     pub fn insert<'v>(self, value: impl Borrow<V::SelfType<'v>>) -> Result<AccessGuardMut<'a, V>> {
-        let value_len = V::as_bytes(value.borrow()).as_ref().len();
-        let key_len = K::as_bytes(&self.key).as_ref().len();
-        check_entry_lengths::<K, V>(key_len, value_len)?;
         self.tree.insert(&self.key, value.borrow())?;
         self.tree.get_mut(&self.key)?.ok_or_else(|| {
             StorageError::Corrupted(
