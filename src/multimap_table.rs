@@ -593,14 +593,12 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
     ) -> Result<bool> {
         let value_bytes = V::as_bytes(value.borrow());
         let value_bytes_ref = value_bytes.as_ref();
-        let key_len = K::as_bytes(key.borrow()).as_ref().len();
-        check_entry_lengths::<K, V>(key_len, value_bytes_ref.len())?;
-        let get_result = self.tree.get(key.borrow())?;
-        let existed = if get_result.is_some() {
-            #[allow(clippy::unnecessary_unwrap)]
-            let guard = get_result.unwrap();
-            let collection_type = guard.value().collection_type();
-            match collection_type {
+        let key_bytes = K::as_bytes(key.borrow());
+        let key_bytes_ref = key_bytes.as_ref();
+        check_entry_lengths::<K, V>(key_bytes_ref.len(), value_bytes_ref.len())?;
+
+        let (existed, collection) = if let Some(guard) = self.tree.get_bytes(key_bytes_ref)? {
+            match guard.value().collection_type() {
                 Inline => {
                     let leaf_data = guard.value().as_inline();
                     let accessor = LeafAccessor::new(
@@ -629,7 +627,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                     // Keep the value-set inline only while it fits in half a page AND its entry
                     // count stays within the u16 num_pairs field of an inline leaf; otherwise
                     // convert to a subtree (RawLeafBuilder::new would panic on a u16 overflow).
-                    if required_inline_bytes < self.page_allocator.get_page_size() / 2
+                    let data = if required_inline_bytes < self.page_allocator.get_page_size() / 2
                         && u16::try_from(new_pairs).is_ok()
                     {
                         let mut data = vec![0; required_inline_bytes];
@@ -653,9 +651,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                         }
                         drop(builder);
                         drop(guard);
-                        let inline_data = DynamicCollection::<V>::make_inline_data(&data);
-                        self.tree
-                            .insert(key.borrow(), &DynamicCollection::new(&inline_data))?;
+                        DynamicCollection::<V>::make_inline_data(&data)
                     } else {
                         // convert into a subtree
                         let mut page = self
@@ -673,15 +669,13 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                             self.freed_pages.clone(),
                             self.allocated_pages.clone(),
                         );
-                        let existed = subtree.insert(value.borrow(), &())?.is_some();
+                        let existed = subtree
+                            .insert_bytes(value_bytes_ref, <() as Value>::as_bytes(&()))?
+                            .is_some();
                         assert_eq!(existed, found);
-                        let subtree_data =
-                            DynamicCollection::<V>::make_subtree_data(subtree.get_root().unwrap());
-                        self.tree
-                            .insert(key.borrow(), &DynamicCollection::new(&subtree_data))?;
-                    }
-
-                    found
+                        DynamicCollection::<V>::make_subtree_data(subtree.get_root().unwrap())
+                    };
+                    (found, data)
                 }
                 SubtreeV2 => {
                     let mut subtree: BtreeMut<V, ()> = BtreeMut::new(
@@ -692,24 +686,22 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                         self.allocated_pages.clone(),
                     );
                     drop(guard);
-                    let existed = subtree.insert(value.borrow(), &())?.is_some();
+                    let existed = subtree
+                        .insert_bytes(value_bytes_ref, <() as Value>::as_bytes(&()))?
+                        .is_some();
                     let subtree_data =
                         DynamicCollection::<V>::make_subtree_data(subtree.get_root().unwrap());
-                    self.tree
-                        .insert(key.borrow(), &DynamicCollection::new(&subtree_data))?;
-
-                    existed
+                    (existed, subtree_data)
                 }
             }
         } else {
-            drop(get_result);
             let required_inline_bytes = RawLeafBuilder::required_bytes(
                 1,
                 value_bytes_ref.len(),
                 V::fixed_width(),
                 <() as Value>::fixed_width(),
             );
-            if required_inline_bytes < self.page_allocator.get_page_size() / 2 {
+            let data = if required_inline_bytes < self.page_allocator.get_page_size() / 2 {
                 let mut data = vec![0; required_inline_bytes];
                 let mut builder = RawLeafBuilder::new(
                     &mut data,
@@ -720,9 +712,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                 );
                 builder.append(value_bytes_ref, <() as Value>::as_bytes(&()).as_ref());
                 drop(builder);
-                let inline_data = DynamicCollection::<V>::make_inline_data(&data);
-                self.tree
-                    .insert(key.borrow(), &DynamicCollection::new(&inline_data))?;
+                DynamicCollection::<V>::make_inline_data(&data)
             } else {
                 let mut subtree: BtreeMut<V, ()> = BtreeMut::new(
                     None,
@@ -731,15 +721,13 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                     self.freed_pages.clone(),
                     self.allocated_pages.clone(),
                 );
-                subtree.insert(value.borrow(), &())?;
-                let subtree_data =
-                    DynamicCollection::<V>::make_subtree_data(subtree.get_root().unwrap());
-                self.tree
-                    .insert(key.borrow(), &DynamicCollection::new(&subtree_data))?;
-            }
-            false
+                subtree.insert_bytes(value_bytes_ref, <() as Value>::as_bytes(&()))?;
+                DynamicCollection::<V>::make_subtree_data(subtree.get_root().unwrap())
+            };
+            (false, data)
         };
 
+        self.tree.insert_bytes(key_bytes_ref, &collection)?;
         if !existed {
             self.num_values += 1;
         }

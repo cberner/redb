@@ -1882,6 +1882,29 @@ fn insert_serializes_key_and_value_once() {
     let mut reserved = txn.open_table(RESERVED).unwrap();
     reserved.insert_reserve(&key, 8).unwrap();
     assert_eq!(key.calls.get(), 1);
+
+    const MULTIMAP: MultimapTableDefinition<Counted, Counted> =
+        MultimapTableDefinition::new("multi");
+    let mut multimap = txn.open_multimap_table(MULTIMAP).unwrap();
+    let mut insert = |key: &[u8], value: &[u8]| {
+        let key = Counted::from_bytes(key);
+        let value = Counted::from_bytes(value);
+
+        let existed = multimap.insert(&key, &value).unwrap();
+
+        assert_eq!(key.calls.get(), 1);
+        assert_eq!(value.calls.get(), 1);
+        existed
+    };
+
+    assert!(!insert(b"a", b"first"));
+    assert!(!insert(b"a", b"second"));
+    assert!(insert(b"a", b"second"));
+    let page_sized_value = vec![0; txn.stats().unwrap().page_size()];
+    assert!(!insert(b"a", &page_sized_value));
+    assert!(!insert(b"a", b"third"));
+    assert!(insert(b"a", b"third"));
+    assert!(!insert(b"b", &page_sized_value));
 }
 
 #[test]

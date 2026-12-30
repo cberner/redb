@@ -452,16 +452,22 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
     ) -> Result<Option<AccessGuard<'_, V>>> {
         let value_bytes = V::as_bytes(value);
         let key_bytes = K::as_bytes(key);
-        let value_bytes = value_bytes.as_ref();
-        let key_bytes = key_bytes.as_ref();
-        check_entry_lengths::<K, V>(key_bytes.len(), value_bytes.len())?;
         #[cfg(feature = "logging")]
         trace!(
             "Btree(root={:?}): Inserting {:?} with value of length {}",
             &self.root,
             key,
-            value_bytes.len()
+            value_bytes.as_ref().len()
         );
+        self.insert_bytes(key_bytes.as_ref(), value_bytes.as_ref())
+    }
+
+    pub(crate) fn insert_bytes(
+        &mut self,
+        key_bytes: &[u8],
+        value_bytes: &[u8],
+    ) -> Result<Option<AccessGuard<'_, V>>> {
+        check_entry_lengths::<K, V>(key_bytes.len(), value_bytes.len())?;
         let mut operation: MutateHelper<'_, '_, K, V> = MutateHelper::new(
             &mut self.root,
             &self.page_allocator,
@@ -587,6 +593,10 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
 
     pub(crate) fn get(&self, key: &K::SelfType<'_>) -> Result<Option<AccessGuard<'_, V>>> {
         self.read_tree()?.get(key)
+    }
+
+    pub(crate) fn get_bytes(&self, key: &[u8]) -> Result<Option<AccessGuard<'_, V>>> {
+        self.read_tree()?.get_bytes(key)
     }
 
     pub(crate) fn get_mut(
@@ -1191,8 +1201,12 @@ impl<K: Key, V: Value> Btree<K, V> {
     }
 
     pub(crate) fn get(&self, key: &K::SelfType<'_>) -> Result<Option<AccessGuard<'static, V>>> {
+        self.get_bytes(K::as_bytes(key).as_ref())
+    }
+
+    fn get_bytes(&self, key: &[u8]) -> Result<Option<AccessGuard<'static, V>>> {
         if let Some(ref root_page) = self.cached_root {
-            self.get_helper(root_page, K::as_bytes(key).as_ref())
+            self.get_helper(root_page, key)
         } else {
             Ok(None)
         }
